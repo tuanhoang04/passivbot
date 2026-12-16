@@ -251,7 +251,7 @@ def _shader_compile_options(source: str, vendor: str) -> tuple[str, ...]:
         return ("--std=c++17", "--fmad=false")
     # hipRTC rejects NVRTC's --fmad=false. Pin contraction separately from
     # optimization so the CUDA/Metal arithmetic contract remains unchanged.
-    options = ("--std=c++17", "-ffp-contract=off", "-fno-unroll-loops")
+    options = ("--std=c++17", "-ffp-contract=off", "-fno-unroll-loops", "-mllvm", "-amdgpu-function-calls=false")
     native = re.search(r"^#define\s+PASSIVBOT_HSL_FACTUAL_ONLY\s+1\s*$", source, re.M)
     temporal = re.search(
         r"^#define\s+PASSIVBOT_(?:EMA|TM)_MULTICOIN_CHUNKED\s+1\s*$", source, re.M,
