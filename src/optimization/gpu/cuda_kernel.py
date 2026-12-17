@@ -251,7 +251,9 @@ def _shader_compile_options(source: str, vendor: str) -> tuple[str, ...]:
         return ("--std=c++17", "--fmad=false")
     # hipRTC rejects NVRTC's --fmad=false. Pin contraction separately from
     # optimization so the CUDA/Metal arithmetic contract remains unchanged.
-    options = ("--std=c++17", "-ffp-contract=off", "-fno-unroll-loops", "-mllvm", "-amdgpu-function-calls=false")
+    options = ("--std=c++17", "-ffp-contract=off", "-fno-unroll-loops", "-mllvm", "-amdgpu-function-calls=false",
+               # The default limit of 1024 threads caps gfx906 at 64 vector registers.
+               "--gpu-max-threads-per-block=256")
     native = re.search(r"^#define\s+PASSIVBOT_HSL_FACTUAL_ONLY\s+1\s*$", source, re.M)
     temporal = re.search(
         r"^#define\s+PASSIVBOT_(?:EMA|TM)_MULTICOIN_CHUNKED\s+1\s*$", source, re.M,
@@ -275,8 +277,8 @@ class CudaShaderLibrary:
         self._shared_side_replay = _shared_side_replay(source)
         lanes = re.search(r"^#define PASSIVBOT_HIP_REPLAY_LANES (\d+)$", source, re.M)
         self._replay_lanes = int(lanes[1]) if lanes and self._vendor == "hip" else 1
-        if self._replay_lanes not in (1, 4):
-            raise ValueError("HIP replay supports one or four candidates per block")
+        if self._replay_lanes not in (1, 4, 64):
+            raise ValueError("HIP replay supports one, four or 64 candidates per block")
         self._scalar_parameters = {}
         self._byte_parameters = {}
         for name, signature in re.findall(r"kernel\s+void\s+(\w+)\((.*?)\)\s*\{", source, re.S):

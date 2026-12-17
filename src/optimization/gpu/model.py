@@ -21,6 +21,16 @@ MPS_MAX_BATCH_CANDIDATES = 4096
 MPS_MAX_INITIAL_BATCH_CANDIDATES = 3072
 CUDA_TM_MULTICOIN_CHUNK_CANDIDATES = 1024
 CUDA_MAX_BATCH_CANDIDATES = 8192
+EXPLICIT_MAX_BATCH_CANDIDATES = 4096
+
+
+def explicit_candidate_limit(batch_size, default):
+    """Let a configured integer batch size raise the default candidate limit."""
+    if type(batch_size) is not int:
+        return default
+    return max(default, min(batch_size, EXPLICIT_MAX_BATCH_CANDIDATES))
+
+
 CUDA_MAX_PACKED_REPLAY_THREADS = 8
 CUDA_PACKED_REPLAY_MIN_BLOCKS = 128
 CUDA_PACKED_REPLAY_BLOCKS_PER_SM = 2

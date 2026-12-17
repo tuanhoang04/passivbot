@@ -436,7 +436,9 @@ def run_backend(*, config, evaluator_for_pool, recorder, overrides_list,
     input_memory_budget = getattr(evaluator_for_pool, "_gpu_input_memory_budget", None)
     device = None
     initial_width = None
-    candidate_limit = 1024
+    from optimization.gpu.model import explicit_candidate_limit
+
+    candidate_limit = explicit_candidate_limit(batch_size, 1024)
     if max_throughput:
         from optimization.gpu.residency import CudaInputMemoryBudget, MpsInputMemoryBudget
         from optimization.gpu.runtime import gpu_device

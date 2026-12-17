@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 import math
+import os
 import statistics
 from optimization.progress import log_tokens
 
@@ -18,7 +19,8 @@ WINDOW = 24
 MIN_SECONDS = 30.0
 _REPLAY_SAMPLES = ContextVar("gpu_tuning_replay_samples", default=None)
 _COMPILATION_EVIDENCE = ContextVar("gpu_compilation_evidence", default=None)
-DESKTOP_REPLAY_TARGET_SECONDS = 0.05
+# Longer launches trade desktop responsiveness for throughput.
+DESKTOP_REPLAY_TARGET_SECONDS = float(os.environ.get("PASSIVBOT_GPU_REPLAY_TARGET_SECONDS") or 0.05)
 MAX_REPLAY_TARGET_SECONDS = 1.0
 DESKTOP_INITIAL_REPLAY_BARS = 8
 

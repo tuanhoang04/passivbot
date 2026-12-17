@@ -76,7 +76,7 @@ def test_single_lane_codegen_retains_scalar_shared_storage():
 #endif''' in cuda_kernel._CUDA_PREAMBLE
 
 
-@pytest.mark.parametrize('max_throughput,expected', [(False, 1024), (True, 2048)])
+@pytest.mark.parametrize('max_throughput,expected', [(False, 4096), (True, 2048)])
 def test_rocm_dispatch_candidate_ceiling(monkeypatch, max_throughput, expected):
     from optimization.gpu import runtime, service
 
@@ -163,6 +163,10 @@ def test_rocm_max_keeps_accounting_without_global_state(monkeypatch, capacity, l
     ("amd", "conservative", 1024, 16, 1, "trailing_martingale", "gfx1030", 1),
     ("nvidia", "max", 1024, 16, 1, "trailing_martingale", "gfx1030", 1),
     ("amd", "max", 1024, 16, 1, "trailing_martingale", "gfx1030:xnack-", 4),
+    ("amd", "conservative", 64, 10, 1, "trailing_martingale", "gfx906:sramecc-:xnack-", 64),
+    ("amd", "conservative", 2048, 10, 2, "trailing_martingale", "gfx906", 64),
+    ("amd", "conservative", 2048, 10, 1, "ema_anchor", "gfx906", 1),
+    ("nvidia", "conservative", 2048, 10, 1, "trailing_martingale", "gfx906", 1),
 ])
 def test_packed_lane_guard_boundaries(monkeypatch, vendor, mode, capacity, coins,
                                       sides, strategy, arch, expected):
@@ -227,3 +231,13 @@ def test_hip_whole_native_replay_uses_safe_optimizer_level(strategy, native, tem
     assert cuda_kernel._shader_compile_options(source, "cuda") == (
         "--std=c++17", "--fmad=false",
     )
+
+
+def test_explicit_batch_size_raises_candidate_limit():
+    from optimization.gpu.model import explicit_candidate_limit
+
+    assert explicit_candidate_limit(None, 1024) == 1024
+    assert explicit_candidate_limit("auto", 1024) == 1024
+    assert explicit_candidate_limit(64, 1024) == 1024
+    assert explicit_candidate_limit(3000, 1024) == 3000
+    assert explicit_candidate_limit(99999, 1024) == 4096

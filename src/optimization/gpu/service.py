@@ -61,6 +61,7 @@ from optimization.gpu.model import (
     MPS_TM_MULTICOIN_CHUNK_CANDIDATES,
     MPS_MAX_BATCH_CANDIDATES,
     CUDA_TM_MULTICOIN_CHUNK_CANDIDATES,
+    explicit_candidate_limit,
     CUDA_MAX_BATCH_CANDIDATES,
     CUDA_FACTUAL_HSL_REPLAY_CHUNK_BARS,
     ProxyMarket,
@@ -1043,7 +1044,11 @@ def _mps_multicoin_dispatch_plan(
 
             chunk_candidates = max_candidate_limits(device)[1]
         else:
-            chunk_candidates = CUDA_TM_MULTICOIN_CHUNK_CANDIDATES
+            # An explicit batch_size can exceed the default width; runners still
+            # narrow it to their scratch budget.
+            chunk_candidates = explicit_candidate_limit(
+                requested_batch_size, CUDA_TM_MULTICOIN_CHUNK_CANDIDATES
+            )
     dispatch_candidates = (
         min(requested_batch_size, chunk_candidates)
         if temporal_chunking
@@ -2143,6 +2148,15 @@ class SharedAccountReplay:
         )
         if packed_cuda:
             runner.cuda_global_replay_side_state = True
+        if (
+            rocm and getattr(self, "strategy_kind", None) == "trailing_martingale"
+            and getattr(runner, "max_dispatch_candidate_bars", None) is not None
+            and (getattr(self._torch.cuda.get_device_properties(runner.bars.device),
+                         "gcnArchName", None) or "").split(":")[0] == "gfx906"
+        ):
+            # One candidate per lane of a 64-wide wave. Replay state normally
+            # stays in private memory, which the hardware interleaves by lane.
+            runner.hip_replay_lanes = 64
         if device == "cuda" and (self._automatic_scratch_budget or packed_cuda):
             from optimization.gpu.autotune import cuda_history_budget
 

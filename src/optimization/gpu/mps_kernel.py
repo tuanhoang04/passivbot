@@ -822,8 +822,8 @@ def _ema_anchor_multicoin_shader_library(
             raise RuntimeError("GPU source is missing the EMA replay-state contract")
         source = "#define PASSIVBOT_EMA_MULTICOIN_CHUNKED 1\n" + source
     if hip_replay_lanes != 1:
-        if hip_replay_lanes != 4:
-            raise ValueError("HIP replay supports one or four candidates per block")
+        if hip_replay_lanes not in (4, 64):
+            raise ValueError("HIP replay supports one, four or 64 candidates per block")
         source = f"#define PASSIVBOT_HIP_REPLAY_LANES {hip_replay_lanes}\n" + source
     if cuda_global_replay_side_state:
         source = _with_cuda_global_replay_side_state(source)
@@ -923,8 +923,8 @@ def _trailing_martingale_multicoin_shader_library(
             )
         source = "#define PASSIVBOT_TM_MULTICOIN_CHUNKED 1\n" + source
     if hip_replay_lanes != 1:
-        if hip_replay_lanes != 4:
-            raise ValueError("HIP replay supports one or four candidates per block")
+        if hip_replay_lanes not in (4, 64):
+            raise ValueError("HIP replay supports one, four or 64 candidates per block")
         source = f"#define PASSIVBOT_HIP_REPLAY_LANES {hip_replay_lanes}\n" + source
     if cuda_global_replay_side_state:
         source = _with_cuda_global_replay_side_state(source)

@@ -312,12 +312,12 @@ def test_forward_hsl_keeps_only_an_inert_binding(enabled, expected):
 @pytest.mark.parametrize(
     "strategy,batch,bars,sides,cap,metal_expected,cuda_expected",
     [
-        ("trailing_martingale", 4096, 900000, 1, 1_000_000_000, (1024, 2048), (1024, 128)),
-        ("trailing_martingale", 4096, 60000, 1, 1_000_000_000, (1024, 2048), (1024, 128)),
-        ("trailing_martingale", 4096, 4320, 1, 1_000_000_000, (1024, 2048), (1024, 128)),
+        ("trailing_martingale", 4096, 900000, 1, 1_000_000_000, (1024, 2048), (4096, 128)),
+        ("trailing_martingale", 4096, 60000, 1, 1_000_000_000, (1024, 2048), (4096, 128)),
+        ("trailing_martingale", 4096, 4320, 1, 1_000_000_000, (1024, 2048), (4096, 128)),
         ("trailing_martingale", 16, 900000, 1, 1_000_000_000, (16, 8192), (16, 128)),
-        ("trailing_martingale", 4096, 900000, 2, 1_000_000_000, (1024, 2048), (1024, 128)),
-        ("ema_anchor", 4096, 900000, 1, 1_000_000_000, (1024, 2048), (1024, 128)),
+        ("trailing_martingale", 4096, 900000, 2, 1_000_000_000, (1024, 2048), (4096, 128)),
+        ("ema_anchor", 4096, 900000, 1, 1_000_000_000, (1024, 2048), (4096, 128)),
         ("trailing_martingale", 4096, 900000, 1, 100, (3, 1), (1, 3)),
         ("trailing_martingale", 4096, 900000, 2, 1000, (17, 1), (1, 17)),
     ],
@@ -355,7 +355,7 @@ def test_cuda_tm_long_history_has_interrupt_boundaries_below_work_cap(sides, bat
 
 
 @pytest.mark.parametrize("batch", [1, 17, 512, 513, 1024, 1025, 4096])
-@pytest.mark.parametrize("device,limit", [("mps", 1024), ("cuda", 1024)])
+@pytest.mark.parametrize("device,limit", [("mps", 1024), ("cuda", 4096)])
 def test_multicoin_temporal_plan_respects_requested_batch_and_state_cap(
     batch, device, limit
 ):

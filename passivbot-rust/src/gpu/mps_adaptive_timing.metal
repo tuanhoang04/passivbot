@@ -6,6 +6,9 @@ struct AdaptiveTiming {
     int window;
     float mean, square, score;
     int flat_returns, last_k;
+    // Running sums since the last window multiple, used for the periodic rebuild.
+    float fresh_mean, fresh_square;
+    int fresh_count;
 };
 
 inline AdaptiveTiming load_adaptive_timing(constant float* params, int offset) {
@@ -25,6 +28,9 @@ inline AdaptiveTiming load_adaptive_timing(constant float* params, int offset) {
     a.score = NAN; // Insufficient history, never a fabricated neutral score.
     a.flat_returns = 0;
     a.last_k = -1;
+    a.fresh_mean = 0.0f;
+    a.fresh_square = 0.0f;
+    a.fresh_count = 0;
     return a;
 }
 
@@ -53,6 +59,28 @@ inline void update_adaptive_rms(
     bool restart = a.last_k != k - 1;
     a.last_k = k;
     float square_before = a.square;
+    // Accumulate the next periodic rebuild one return at a time. At a window
+    // multiple these sums hold exactly the rebuild loop's operation sequence,
+    // so results are bit-identical. Scanning the window there instead stalls
+    // every candidate in a GPU launch behind whichever one is rebuilding.
+    if (restart) {
+        a.fresh_mean = 0.0f;
+        a.fresh_square = 0.0f;
+        a.fresh_count = n == 1 ? 0 : -2000000000; // Incomplete until the next multiple.
+    }
+    a.fresh_mean = fma(decay, a.fresh_mean, alpha * value);
+    a.fresh_square = fma(decay, a.fresh_square, alpha * value * value);
+    a.fresh_count += 1;
+    const bool rebuild_due = n % a.window == 0;
+    const bool rebuild_ready = rebuild_due && !restart && n > a.window
+        && a.fresh_count == a.window;
+    const float ready_mean = a.fresh_mean;
+    const float ready_square = a.fresh_square;
+    if (rebuild_due) {
+        a.fresh_mean = 0.0f;
+        a.fresh_square = 0.0f;
+        a.fresh_count = 0;
+    }
     a.mean = fma(decay, a.mean, alpha * value);
     a.square = fma(decay, a.square, alpha * value * value);
     if (n > a.window) {
@@ -65,10 +93,13 @@ inline void update_adaptive_rms(
     if (a.flat_returns >= a.window) {
         a.mean = 0.0f;
         a.square = 0.0f;
-    } else if (restart || (n > a.window && (n % a.window == 0
+    } else if (rebuild_ready) {
+        a.mean = ready_mean;
+        a.square = ready_square;
+    } else if (restart || (n > a.window && (rebuild_due
                || a.square <= 0.0001f * square_before))) {
         // Bound accumulated subtraction error, especially when a shock expires.
-        // Periodic rebuilding is O(window) once per window: amortized O(1).
+        // Only restarts and expiring shocks normally reach this O(window) scan.
         a.mean = 0.0f;
         a.square = 0.0f;
         for (int j = max(first_valid + 1, k - a.window + 1); j <= k; ++j) {

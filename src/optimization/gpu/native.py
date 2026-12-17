@@ -130,7 +130,9 @@ class NativeBacktestService:
                  host_preparation=None):
         from optimization.gpu.autotune import is_auto
         from optimization.gpu.execution_tuning import ExecutionBatchTuner
-        from optimization.gpu.model import CUDA_MAX_BATCH_CANDIDATES, CUDA_MAX_INITIAL_BATCH_CANDIDATES
+        from optimization.gpu.model import (
+            CUDA_MAX_BATCH_CANDIDATES, CUDA_MAX_INITIAL_BATCH_CANDIDATES, explicit_candidate_limit,
+        )
 
         tuning_mode = resolve_gpu_tuning_mode(tuning_mode)
         self._tuning_mode = tuning_mode
@@ -141,7 +143,8 @@ class NativeBacktestService:
         # Provisional until the worker discovers the vendor. Construction must
         # remain torch-free; the owner clamps physical capacity before replay.
         if max_pending is _DEFAULT:
-            max_pending = CUDA_MAX_BATCH_CANDIDATES if self._max_throughput else 1024
+            max_pending = (CUDA_MAX_BATCH_CANDIDATES if self._max_throughput
+                           else explicit_candidate_limit(batch_size, 1024))
         if max_cohort_width is not None and (
             not self._max_throughput or type(max_cohort_width) is not int or max_cohort_width < 1
         ):
