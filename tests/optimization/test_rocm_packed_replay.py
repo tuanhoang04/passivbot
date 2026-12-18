@@ -165,7 +165,7 @@ def test_rocm_max_keeps_accounting_without_global_state(monkeypatch, capacity, l
     ("amd", "max", 1024, 16, 1, "trailing_martingale", "gfx1030:xnack-", 4),
     ("amd", "conservative", 64, 10, 1, "trailing_martingale", "gfx906:sramecc-:xnack-", 64),
     ("amd", "conservative", 2048, 10, 2, "trailing_martingale", "gfx906", 64),
-    ("amd", "conservative", 2048, 10, 1, "ema_anchor", "gfx906", 1),
+    ("amd", "conservative", 2048, 10, 1, "ema_anchor", "gfx906", 64),
     ("nvidia", "conservative", 2048, 10, 1, "trailing_martingale", "gfx906", 1),
 ])
 def test_packed_lane_guard_boundaries(monkeypatch, vendor, mode, capacity, coins,

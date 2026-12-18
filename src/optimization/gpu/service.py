@@ -2149,7 +2149,7 @@ class SharedAccountReplay:
         if packed_cuda:
             runner.cuda_global_replay_side_state = True
         if (
-            rocm and getattr(self, "strategy_kind", None) == "trailing_martingale"
+            rocm and getattr(self, "strategy_kind", None) in {"trailing_martingale", "ema_anchor"}
             and getattr(runner, "max_dispatch_candidate_bars", None) is not None
             and (getattr(self._torch.cuda.get_device_properties(runner.bars.device),
                          "gcnArchName", None) or "").split(":")[0] == "gfx906"
