@@ -24,6 +24,73 @@ Order planning is computed by a shared Rust orchestrator used by both live tradi
 
 Lighter users: see [signer setup and exchange-specific behavior](docs/exchanges/lighter.md).
 
+## AMD ROCm GPU acceleration (fork)
+
+This fork extends the upstream AMD ROCm backend with gfx906-specific fixes and replay
+optimizations. Passivbot's native GPU optimizer uses HIP and CuPy on AMD GPUs, in addition to
+NVIDIA CUDA and Apple Metal/MPS. The ROCm-specific work in this fork is validated on Linux with a
+**Radeon Pro VII (gfx906, 16 GB)** and targets the `trailing_martingale` and `ema_anchor` replay paths.
+Packed replay is selected only for gfx906; other AMD architectures retain ordinary upstream
+dispatch and should be qualified independently before relying on their results.
+
+### What this fork changes
+
+- **gfx906-safe shader compilation.** HIP shaders are compiled with AMD function calls disabled and
+  a 256-thread block limit. This avoids gfx906 miscompilation and lets the compiler allocate enough
+  vector registers for packed replay.
+- **64-lane packed replay.** Eligible gfx906 Trailing Martingale and EMA Anchor workloads pack one
+  candidate per lane of the GPU's 64-wide wave, keeping replay state in lane-interleaved private
+  memory. Smaller packs and the ordinary replay path remain available through automatic dispatch.
+- **Incremental adaptive RMS rebuilding.** Running sums replace the periodic full-window rebuild
+  scan, removing a launch-wide stall while preserving the rebuild's arithmetic sequence.
+- **Larger explicit batches.** An integer `batch_size` above 1,024 raises the CUDA/HIP candidate
+  ceiling, up to 4,096. Defaults and automatic throughput tuning retain their existing caps.
+- **Configurable desktop responsiveness.** `PASSIVBOT_GPU_REPLAY_TARGET_SECONDS` overrides the
+  default 0.05-second replay target used by autotuning. Larger values favor throughput; the tuner
+  still applies its existing one-second maximum.
+
+### ROCm requirements and checks
+
+Install the full research profile first, then install ROCm-enabled PyTorch and CuPy builds that
+support your GPU architecture:
+
+```sh
+python3 -m pip install -e ".[full]"
+```
+
+PyTorch must expose the AMD device through its ROCm `torch.cuda` interface, and CuPy must provide
+the matching ROCm/HIP runtime. A CUDA-only PyTorch or CuPy installation is not sufficient. Verify
+both before optimizing:
+
+```sh
+python - <<'PY'
+import torch
+import cupy
+
+print("PyTorch:", torch.__version__)
+print("HIP:", torch.version.hip)
+print("GPU:", torch.cuda.get_device_name(0))
+print("CuPy:", cupy.__version__)
+print("CuPy HIP runtime:", cupy.cuda.runtime.is_hip)
+assert torch.cuda.is_available()
+assert torch.version.hip
+assert cupy.cuda.runtime.is_hip
+PY
+```
+
+Then use the normal backtest and optimization commands described below. For example:
+
+```sh
+passivbot optimize configs/examples/default_trailing_martingale_long.json --optimizer-backend gpu
+```
+
+GPU acceleration applies to backtesting and optimization; live order execution and exchange
+connectivity are unchanged.
+
+> **Numerical validation:** GPU replay uses float32, so small numerical differences from CPU replay
+> can occur, as they can with CUDA. Recheck shortlisted configurations on CPU, including other
+> balances and unseen date ranges, before drawing conclusions or enabling live trading.
+
 ## Strategy
 
 The default `trailing_martingale` strategy starts with a small entry and can add to a position
@@ -211,6 +278,8 @@ python3 -m jupyter lab
 - `python3 -m pip install -e .` for live trading only
 - `python3 -m pip install -e ".[full]"` for backtesting, optimization, downloader, and advanced tools
 - `python3 -m pip install -e ".[dev]"` for contributor tooling on top of the full install
+- Optional AMD GPU optimization: a compatible ROCm-enabled PyTorch HIP runtime and CuPy build;
+  see [AMD ROCm GPU acceleration](#amd-rocm-gpu-acceleration-fork)
 
 ## Example configurations
 
