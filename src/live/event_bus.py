@@ -224,6 +224,7 @@ class EventTypes:
     EXECUTION_MIN_COST_ATTRIBUTION = "execution.min_cost_attribution"
     ORDER_CLOSE_REPLACEMENT_TIMING = "order.close_replacement_timing"
     ENTRY_INITIAL_ELIGIBILITY = "entry.initial_eligibility"
+    ORDER_PARTIAL_FILL = "order.partial_fill"
     ORDER_CHURN_EVIDENCE = "order.churn_evidence"
     ORDER_CHURN_ADMISSION = "order.churn_admission"
     ORDER_CHURN_ACTIONS_ACCOUNTED = "order.churn_actions_accounted"
@@ -235,6 +236,7 @@ class EventTypes:
     EXECUTION_CANCEL_SUCCEEDED = "execution.cancel_succeeded"
     EXECUTION_CANCEL_FAILED = "execution.cancel_failed"
     EXECUTION_CANCEL_AMBIGUOUS_TERMINAL = "execution.cancel_ambiguous_terminal"
+    ENTRY_CONFIRMATION = "execution.entry_confirmation"
     EXECUTION_AMBIGUOUS = "execution.ambiguous"
     EXECUTION_CONFIRMATION_REQUESTED = "execution.confirmation_requested"
     EXECUTION_CONFIRMATION_SATISFIED = "execution.confirmation_satisfied"
@@ -367,7 +369,11 @@ class ReasonCodes:
     ACCOUNT_CANCEL_FIRST_BARRIER = "account_cancel_first_barrier"
     UNRESOLVED_CREATE_ATTEMPT = "unresolved_create_attempt"
     ORDINARY_CREATE_WAVE_STOPPED = "ordinary_create_wave_stopped"
+    ENTRY_ORDER_MISSING = "entry_order_missing"
+    PREPARED_INPUTS_EXPIRED = "prepared_inputs_expired"
     EXCHANGE_MARGIN_RETRY = "exchange_margin_retry"
+    CANCEL_ADMISSION_DENIED = "cancel_admission_denied"
+    ORDINARY_CANCEL_WAVE_STOPPED = "ordinary_cancel_wave_stopped"
     CANCEL_BATCH_CAPACITY = "cancel_batch_capacity"
     BATCH_CAPACITY = "batch_capacity"
     LENGTH_MISMATCH = "length_mismatch"
@@ -627,6 +633,7 @@ PHASE1_EVENT_TYPES = {
     EventTypes.EXECUTION_MIN_COST_ATTRIBUTION,
     EventTypes.ORDER_CLOSE_REPLACEMENT_TIMING,
     EventTypes.ENTRY_INITIAL_ELIGIBILITY,
+    EventTypes.ORDER_PARTIAL_FILL,
     EventTypes.ORDER_CHURN_EVIDENCE,
     EventTypes.ORDER_CHURN_ADMISSION,
     EventTypes.ORDER_CHURN_ACTIONS_ACCOUNTED,
@@ -638,6 +645,7 @@ PHASE1_EVENT_TYPES = {
     EventTypes.EXECUTION_CANCEL_SUCCEEDED,
     EventTypes.EXECUTION_CANCEL_FAILED,
     EventTypes.EXECUTION_CANCEL_AMBIGUOUS_TERMINAL,
+    EventTypes.ENTRY_CONFIRMATION,
     EventTypes.EXECUTION_AMBIGUOUS,
     EventTypes.EXECUTION_CONFIRMATION_REQUESTED,
     EventTypes.EXECUTION_CONFIRMATION_SATISFIED,
@@ -1509,6 +1517,7 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     EventTypes.EXECUTION_MIN_COST_ATTRIBUTION: EventRoute(console=True, text=True),
     EventTypes.ORDER_CLOSE_REPLACEMENT_TIMING: EventRoute(console=False, text=False),
     EventTypes.ENTRY_INITIAL_ELIGIBILITY: EventRoute(console=False, text=False),
+    EventTypes.ORDER_PARTIAL_FILL: EventRoute(console=False, text=False),
     EventTypes.ORDER_CHURN_EVIDENCE: EventRoute(console=False, text=False),
     EventTypes.ORDER_CHURN_ADMISSION: EventRoute(console=False, text=False),
     EventTypes.ORDER_CHURN_ACTIONS_ACCOUNTED: EventRoute(console=False, text=False),
@@ -1522,6 +1531,7 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     EventTypes.EXECUTION_CANCEL_SUCCEEDED: EventRoute(console=True, text=True),
     EventTypes.EXECUTION_CANCEL_FAILED: EventRoute(console=True, text=True),
     EventTypes.EXECUTION_CANCEL_AMBIGUOUS_TERMINAL: EventRoute(console=True, text=True),
+    EventTypes.ENTRY_CONFIRMATION: EventRoute(console=True, text=True),
     EventTypes.EXECUTION_AMBIGUOUS: EventRoute(console=True, text=True),
     EventTypes.EXECUTION_CONFIRMATION_REQUESTED: EventRoute(console=False),
     EventTypes.EXECUTION_CONFIRMATION_SATISFIED: EventRoute(console=True, text=True),
@@ -4112,6 +4122,11 @@ def format_console_event(event: LiveEvent) -> str:
             f"[order] malformed open order snapshot; deferring {scope} | "
             f"affected_symbols={data['symbol_count']} malformed={data['order_count']} "
             f"symbols={sample} error_type={','.join(data['error_types'])}"
+        )
+    if event.event_type == EventTypes.ENTRY_CONFIRMATION:
+        return (
+            f"[order] {event.symbol} {event.pside} missing entry {event.data['outcome']} | "
+            f"age={event.data['age_seconds']:.1f}s limit={event.data['limit_seconds']}s"
         )
     if event.event_type == EventTypes.ORDINARY_PLANNING_STARVED:
         return (

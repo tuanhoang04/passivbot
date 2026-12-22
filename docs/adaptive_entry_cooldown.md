@@ -45,10 +45,17 @@ ready candidates are not ranked as a smaller substitute universe.
 
 Live ranking may carry the latest complete, contiguous RMS observation within the
 same per-symbol age allowance used by other Forager ranking metrics. Debug logs
-identify the source, span and age. Cooldown requires the current completed window.
+identify the source, span and age. When cooldown needs a score, it requires the
+current completed window.
 Unknown gaps and stale tails are never turned into zero returns to make RMS fade.
 An unavailable enabled input defers the affected entry/ranking consumer while
 independent closes and protective actions continue. Invalid prices are errors.
+
+For an open position, `strategy.held_entry_availability` warns when Rust cannot
+evaluate the next entry because a required input is unavailable. The warning
+identifies the side's RMS span when that input caused the deferral. A running
+cooldown can leave no entry even when a separate close warning appears. That
+combination alone does not trigger an entry warning.
 
 ## Additive minutes
 
@@ -99,9 +106,47 @@ configured duration, including when base is zero. Quiet conditions return toward
 the base plus the exposure contribution, subject to the bounds.
 
 Positive effective duration stages at most one add. At zero effective duration,
-the existing strategy's simultaneous-ladder/retracement rules apply. Partial
-fills keep the current latest-increasing-fill semantics; this feature does not
-introduce logical-order completion tracking or exempt re-entry fragments.
+the existing strategy's simultaneous-ladder/retracement rules apply. Each execution that
+adds to the position updates the actual cooldown immediately.
+
+If the current RMS score is unavailable, Passivbot checks whether every possible
+score gives the same decision for an open position. For example, with a delay
+between zero and ten minutes, EMA Anchor can add after ten minutes. A grid can
+still need RMS then, because zero delay may allow several orders while a positive
+delay allows only one. This check excludes partial orders on that side. It requires
+a known last increase or confirmed fill history showing no increase throughout
+the maximum cooldown. That history can prove expiry after restart without a saved
+timer. The check never substitutes a score or changes Forager
+ranking, warmup, fill-history requirements or close handling.
+
+## Partially filled limit orders
+
+Suppose an entry for 10 fills 9. The original 1 may stay on the book during
+cooldown if the strategy still wants that exact remainder at that price and
+only this order's executions triggered the wait. An independent increase can
+block it. A canceled order cannot be recreated through this exception, even
+with the same quantity and price. All new entries and replacements obey the
+actual cooldown.
+
+For both entries and exits, Passivbot checks the working order against current
+market conditions and settings on every decision. It reconstructs the affected
+strategy calculation without that order's executions, including the earlier
+trailing history, then credits the executions once. A target of 10 with 3
+filled leaves 7. If the target falls to 8, only 5 remain to be executed.
+A changed signal, a risk limit or a protective action can still release the order.
+There is no timer and no promise of completion. Passivbot never crosses the
+spread simply to finish a partial fill.
+
+Outside cooldown, normal price tolerance can preserve the original order
+when a single target moves slightly and the remaining quantity is unchanged.
+The match cannot raise entry cost or spend protected loss headroom. Grid
+levels still need the same price tick.
+
+This requires a working bot limit, its exchange order ID, consistent execution
+and position history, and any required candles. If those facts cannot be proved,
+ordinary planning applies. The live event stream reports decisions under
+`order.partial_fill`. Standard historical backtests still use their configured
+limit crossing and fill buffer. They do not predict queue position.
 
 ## Optimization and evaluation
 
@@ -133,7 +178,7 @@ default requirement. Entry-ineligible sides neither
 restrict the candle interval nor extend RMS trade activation.
 Live cooldown fill-history coverage includes globally enabled sides' approved symbols
 and held positions. A removed or ignored held coin can still DCA under graceful stop,
-so its effective cooldown horizon and adverse RMS input remain required. Held policies
+so live still requests its cooldown history and adverse RMS input. Held policies
 are retained conservatively even before per-cycle modes are resolved on restart;
 Rust decides whether a position may add entries. An explicit resolved universe uses
 these symbols' effective policies; inheriting symbols and unresolved or `all` universes

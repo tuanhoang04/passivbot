@@ -117,8 +117,27 @@ or safety proof; losing the initializer declares a new bounded bootstrap.
 Passive per-symbol HSL quote reads update the owner's factual quote cache without stamping the
 planner's market-snapshot surface. A protective wave stamps its cohort when it has panic or
 retired-order work, under the same input validation and write admission rules.
-Freeze each candle acquisition's requested symbol cohort when scheduling it. Later
-position or fill refreshes cannot remove a source from that in-flight request.
+Schedule candle reads from the protective capture's held positions and in-window
+canonical fills, including cached fills before a successful remote receipt. Order-only
+and approved flat symbols do not expand this cohort. Freeze each request before
+protective writes. One owner shares a bounded reader across local and remote work.
+For new symbols, check held positions first and then flat symbols by most recent
+in-window fill across both sides, breaking ties by symbol. This ordering is only an
+acquisition hint. Rust determines gross flattening and cooldown qualification.
+
+A remote sweep follows its initial local batch. While that sweep runs, a protective
+capture can start one cache-only batch for newly relevant symbols. Further additions
+coalesce at the next capture after that cache batch finishes. Keep the remote cohort
+fixed and prune departed symbols when both tasks are idle. Publish each symbol's
+resolutions together. A concurrent local batch that cannot acquire reader slots
+remains eligible on a later capture. While timed-out reads resist cancellation,
+skip new overlapping batches. Only the background sweep may wait for an existing
+cache batch before starting another symbol. A refresh whose cache fallback cannot start
+because the reader is busy retains the previous tapes for those resolutions with
+their original clocks. Empty or failed manager reads count as attempts until the next routine
+refresh. Only scheduling a nonempty remote cohort advances the 60-second deadline.
+Acquisition never gates protection or certifies that a reconstructed cooldown is complete.
+
 With HSL enabled, one owned background task prepares the ordinary symbol universe,
 remote candle data, EMA inputs and quotes. It can join an account refresh already in flight
 before giving the current owned fill task up to two seconds. Early trailing work only preloads
@@ -148,11 +167,33 @@ with the bound plan and allocation until a fresh Rust plan confirms eligibility.
 
 Select the complete quote cohort at the canonical fetch age and retain its factual
 acquisition timestamps. Preparation and quote retries leave planner surface publication
-to the owner. For expired quotes the owner can start one background refresh for the full quote cohort
-alongside the scheduled account read while retaining the prepared candle and EMA inputs
-within the same completed-candle minute. Age-bounded EMA carry-forward and cache-only
-candidate readiness require new preparation. Apply the same reuse checks when the
-shared cache supplies a replacement for expired prepared quotes. The owner keeps its normal inter-cycle wait and consumes only completed quote work.
+to the owner. When quotes expire, one full-cohort quote retry can overlap the scheduled
+account read. Reusing the strategy with renewed quotes (including shared cache hits)
+requires the same completed minute and no Forager cache-dependent readiness. For
+carried close EMAs, freeze the earliest original observation deadline across spans and
+symbols. Check the minute and deadline before scheduling each renewal and again
+when it starts. Check the deadline at consumption even with the original quotes.
+A renewal cannot extend that deadline.
+
+On repeated expiry before acceptance, give one ordinary task up to one second after
+protection. An expired concurrent quote retry can still use one post-protection
+renewal for that strategy. Otherwise rebuild the full preparation if renewal is
+ineligible or already spent. The task must return against the exact cohort that
+ran protection. A change to its sizing balance also rules out close-only rebase. Work
+that outlasts the wait remains owned across passes. A recovery ready at the next
+pass can run immediately after pre-read protection, before another slow account
+read ages its quotes. This requires the original, still-current account cohort,
+no pending confirmations, no detected changes or protective writes, the same
+completed minute, valid close EMAs and current prepared quotes. Recheck the
+completed minute, close EMA deadlines and the quotes used in the calculation
+before service. A newer cached quote cannot extend the plan's lifetime.
+Keep normal account, universe, trailing anchor and receipt checks. If the account
+expires during calculation, discard this recovery plan. Do not retry it against
+a later account read, even if the account facts appear unchanged.
+Keep the scheduled account read, its protection pass and the normal inter-cycle wait.
+When preparation consistently finishes during the next slow account read,
+[ordinary planning can still stall](../../troubleshooting.md#ordinary-planning-stalls-during-slow-account-reads).
+See [expiry escalation](../error_contract.md#live-action-readiness).
 The planner, venue order caps and reconciliation ranking use the same accepted
 quote cohort.
 
@@ -176,8 +217,12 @@ With HSL disabled, ordinary preparation retains initial receipt and readiness ch
 Periodic fill-history polling backs off from 5 seconds to 60 seconds once HSL is disabled and
 fill history is confirmed, covered, and idle, waking immediately back to the 5-second cadence
 (while respecting explicit retry-after deadlines) when fill confirmation, coverage recovery,
-position/fill settling, trailing anchor confirmation, unresolved write/close recovery, or a
-failed fill refresh requires prompt polling.
+position/fill settling, trailing anchor confirmation, a missing acknowledged entry, unresolved
+write/close recovery, or a failed fill refresh requires prompt polling.
+A due poll blocked by position settling or an in-flight read stays due for the next eligible
+pass. If a slow read already satisfied the confirmation, resume normal polling. A newer
+position revision or overlap request still needs its own read. Respect exchange retry
+deadlines and keep strict history coverage checks on the fast cadence during repair backoff.
 It can join an account refresh already in flight before native calculation and
 reacquires canonical quotes after the wait. If another refresh starts during quote
 renewal or the final local candle read, the background task can join it once and
@@ -187,6 +232,11 @@ refresh running. The serialized owner can recheck a ready plan once after the sc
 refresh and protection if account age alone blocked it. The plan retains its original
 snapshot and acquisition times. Admission requires exact account facts, valid clocks,
 no pending confirmations and current consumed receipts.
+
+The offline fake runner settles reads started during market initialization before candle
+warmup so their completion order cannot change the first warmup capture. It uses the same
+bounded startup drain as a skipped initial trading cycle. Failed reads retain their error
+contract and unresolved acquisition stops replay. This adds no live wait or fill requirement.
 
 The offline fake runner drains unmet account confirmations, owner-required fill readiness and
 ordinary execution changes before advancing a bar. After a typed create/cancel connector deferral

@@ -1132,12 +1132,11 @@ async def test_hsl_real_close_reconstructs_halt_on_fresh_bot_then_expires(
         if partial:
 
             def partial_ioc(order, *, fill_price, liquidity):
-                requested = order["amount"]
-                order["amount"] = requested / 2.0
-                fill(order, fill_price=fill_price, liquidity=liquidity)
-                order.update(
-                    amount=requested, remaining=requested / 2.0, status="canceled"
+                fill(
+                    order, fill_price=fill_price, liquidity=liquidity,
+                    execution_qty=order["amount"] / 2.0,
                 )
+                order["status"] = "canceled"  # IOC expires its unfilled remainder.
 
             bot.cca._fill_order = partial_ioc
         try:
@@ -1930,57 +1929,60 @@ async def test_hsl_startup_warmup_failure_policy(failure, caplog):
 
 
 @pytest.mark.asyncio
-async def test_stalled_startup_retries_completed_sources_with_bounded_cadence():
+async def test_stalled_startup_acquires_late_cached_history_before_remote_receipt(monkeypatch):
     import asyncio
     from types import SimpleNamespace
+    import utils
+    from test_hsl_inputs import event
+    from test_hsl_runtime import bot, NOW, SYMBOL
 
+    monkeypatch.setattr(utils, "utc_ms", lambda: NOW)
+    events, reads = [], []
+    value = bot(events=events)
+    value.positions = {}
+    value.get_exchange_time = lambda: NOW
+    value._live_market_snapshot_max_age_ms = lambda: 10_000
+    value.approved_coins_minus_ignored_coins = {"long": {"FLAT"}, "short": set()}
+    value._ensure_freshness_ledger().stamp("open_orders", now_ms=NOW)
+    instance = hsl_live.Owner(value)
+    instance._schedule_clock = lambda: 10.0
     release = asyncio.Event()
+    passes = 0
 
     async def refresh(**kwargs):
+        nonlocal passes
+        passes += 1
+        if passes == 2:
+            assert instance._source_task is instance._source_cache_task is None
+            assert instance._next_sources == 0.0
+            events.append(event(timestamp=NOW - 500, c_mult=1.0))
+        elif passes == 3:
+            assert reads == [(SYMBOL, False), (SYMBOL, True), (SYMBOL, False)]
+            assert instance.sources[SYMBOL].failures
+        elif passes == 4:
+            assert len(reads) == 3
+            instance._next_sources = 0.0
         return True
 
-    bot = SimpleNamespace(
-        stop_signal_received=False,
-        refresh_protective_authoritative_state=refresh,
-        cm=object(),
-        positions={},
-        _pnls_manager=None,
-        config={
-            "live": {},
-            "bot": {"portfolio": {"risk": {'hsl': {'scope': 'portfolio', 'enabled': True}}}},
-        },
-    )
-    instance = hsl_live.Owner(bot)
-    instance.remember_position = lambda: None
-    instance.schedule_history = lambda: None
-    reads = []
-
-    async def read_sources(symbols):
-        assert symbols == ()
-        reads.append(True)
-        # A transient source failure is a completed factual result, not an
-        # exception: the real reader records it and the next acquisition repairs.
-        instance.sources = {"test": "unavailable" if len(reads) == 1 else "recovered"}
-
-    instance._read_sources = read_sources
-    waves = []
-
-    async def protect():
-        waves.append(True)
-        if len(waves) == 2:
-            assert reads == [True]
-            assert instance.sources == {"test": "unavailable"}
-            # The second startup pass respected the retry deadline. Advance only
-            # that deadline, preserving the real event loop clock and task ownership.
-            instance._next_sources = 0.0
-        elif len(waves) == 4:
-            assert len(reads) == 2
-            assert instance.sources == {"test": "recovered"}
+    async def read(symbol, *, allow_remote_fetch, **kwargs):
+        reads.append((symbol, allow_remote_fetch))
+        if len(reads) == 2:
+            raise OSError("transient")
+        if len(reads) == 4:
             release.set()
+        return []
 
-    instance.protect = protect
-    await asyncio.wait_for(instance.during_preparation(release.wait()), 6.0)
-    instance.cancel_inputs()
+    value.refresh_protective_authoritative_state = refresh
+    value.cm = SimpleNamespace(exchange=SimpleNamespace(timeframes={"1m": 1}), get_candles=read)
+    instance.schedule_history = instance.schedule_account_reporting = lambda: None
+    instance.report = lambda wave: None
+    try:
+        await asyncio.wait_for(instance.during_preparation(release.wait()), 6.0)
+        await instance._source_task
+        assert reads[3:] == [(SYMBOL, True)]
+        assert not instance.sources[SYMBOL].failures
+    finally:
+        instance.cancel_inputs()
 
 
 @pytest.mark.asyncio
@@ -1988,41 +1990,38 @@ async def test_source_retry_does_not_replace_resistant_task_or_hide_late_failure
     import asyncio
     from types import SimpleNamespace
 
-    instance = hsl_live.Owner(
-        SimpleNamespace(
-            cm=object(),
-            positions={},
-            _pnls_manager=None,
-            config={
-                "live": {},
-                "bot": {"portfolio": {"risk": {'hsl': {'scope': 'portfolio', 'enabled': True}}}},
-            },
-        )
-    )
+    from live.hsl_candles import Sources
+    from test_hsl_runtime import bot, NOW
+
+    value = bot()
+    value.get_exchange_time = lambda: NOW
+    instance = hsl_live.Owner(value)
     entered, release = asyncio.Event(), asyncio.Event()
     reads = []
 
-    async def read_sources(symbols):
-        assert symbols == ()
-        reads.append(True)
+    async def acquire(symbol, *, allow_remote_fetch, **kwargs):
+        assert symbol == "test"
+        reads.append(allow_remote_fetch)
+        if not allow_remote_fetch:
+            return Sources((), (), 0)
         entered.set()
         await release.wait()
         raise ValueError("malformed producer")
 
-    instance._read_sources = read_sources
-    instance.schedule_sources()
+    instance._reader = SimpleNamespace(acquire=acquire)
+    instance.schedule_sources(["test"])
     original = instance._source_task
-    await entered.wait()
+    await asyncio.wait_for(entered.wait(), 1)
     instance._next_sources = 0.0
-    instance.schedule_sources()
-    assert instance._source_task is original and reads == [True]
+    instance.schedule_sources(["test"])
+    assert instance._source_task is original and reads == [False, True]
     release.set()
     await asyncio.wait((original,))
     # Even before the next retry deadline, a completed programming failure must
     # be retrieved and propagated; neither retry nor the clock may hide it.
     instance._next_sources = float("inf")
     with pytest.raises(ValueError, match="malformed producer"):
-        instance.schedule_sources()
+        instance.schedule_sources({"test"})
     assert instance._source_task is original
 
 
@@ -2356,6 +2355,7 @@ async def test_shutdown_during_ready_protection_prevents_further_service(
     async def prepared():
         return [], [], object(), wave
 
+    instance.schedule_sources = lambda symbols: calls.append(("sources", symbols))
     instance.acquire_quotes = acquire
     bot.calc_protective_panic_orders_to_cancel_and_create = reconcile
     bot.execute_order_plan_to_exchange = execute
@@ -2368,12 +2368,11 @@ async def test_shutdown_during_ready_protection_prevents_further_service(
     result = await instance.cycle()
     assert not result["ordinary_executed"] and not result["updated"]
     assert "write" not in calls and "refresh" not in calls
-    assert (
-        calls
-        == {"before": [], "quotes": ["quotes"], "reconcile": ["quotes", "reconcile"]}[
-            stage
-        ]
-    )
+    assert calls == {
+        "before": [],
+        "quotes": ["quotes"],
+        "reconcile": ["quotes", ("sources", [SYMBOL]), "reconcile"],
+    }[stage]
     assert instance._ordinary is None
 
 
@@ -2517,10 +2516,11 @@ async def test_partial_panic_recovery_retires_resting_close_without_ordinary_pla
         fill = bot.cca._fill_order
 
         def half_close(order, *, fill_price, liquidity):
-            requested = order["amount"]
-            order["amount"] = requested / 2
-            fill(order, fill_price=fill_price, liquidity=liquidity)
-            order.update(amount=requested, remaining=requested / 2, status="canceled")
+            fill(
+                order, fill_price=fill_price, liquidity=liquidity,
+                execution_qty=order["amount"] / 2.0,
+            )
+            order["status"] = "canceled"
 
         bot.cca._fill_order = half_close
         try:
@@ -2654,9 +2654,8 @@ async def test_disabled_hsl_owner_keeps_ordinary_fill_refresh_without_hsl_window
         return True
 
     value.update_pnls = update_pnls
-    owner.schedule_sources()
-    assert not hasattr(owner, "_source_task")
-    assert owner.history_symbols() == set()
+    owner.schedule_sources({"test"})
+    assert owner._source_task is owner._source_cache_task is None
     owner.schedule_history()
     assert await owner._fill_task
     assert calls == [{"source": "hsl"}]
@@ -3398,7 +3397,9 @@ async def test_sub_tolerance_raw_balance_decrease_rejects_loss_spending_close_bu
     bot._hsl_live = instance
     bot.balance_hysteresis_snap_fraction = 0.01
     bot._loss_gate_enabled = lambda: True
-    bot._create_failure_guard = SimpleNamespace()
+    from live.create_failure_guard import CreateFailureGuard
+    bot._create_failure_guard = CreateFailureGuard()
+    bot.get_exchange_time = lambda: now
     bot._pnls_manager = SimpleNamespace(get_events=lambda **_: [])
     bot._realized_loss_memory_diagnostics = {"now": now}
     bot._canonical_open_order_reduce_only = hsl_live.reconciler.extract_order_reduce_only

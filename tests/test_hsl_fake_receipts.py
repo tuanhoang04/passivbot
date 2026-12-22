@@ -246,18 +246,21 @@ async def test_source_cohort_is_owned_before_a_scheduled_close_can_remove_exposu
     value = bot()
     value.get_exchange_time = lambda: NOW
     instance = Owner(value)
-    instance.history_symbols = lambda: set()
     acquired = []
 
-    async def acquire(symbol, **kwargs):
-        acquired.append(symbol)
+    async def acquire(symbol, *, allow_remote_fetch, **kwargs):
+        acquired.append((symbol, allow_remote_fetch))
         return Sources((), (), 0)
 
     instance._reader = SimpleNamespace(acquire=acquire)
-    instance.schedule_sources()
+    capture(
+        value, {}, instance.sources, symbols={"long": [], "short": []},
+        now_ms=NOW, utc_now_ms=NOW, max_current_age_ms=10_000,
+        on_source_symbols=instance.schedule_sources,
+    )
     value.positions = {}
     await instance._source_task
-    assert acquired == [SYMBOL]
+    assert acquired == [(SYMBOL, False), (SYMBOL, True)]
     assert set(instance.sources) == {SYMBOL}
 
 
@@ -333,7 +336,8 @@ async def test_account_outage_cannot_bypass_an_owned_input_acquisition(channel, 
     elif channel == "provider":
         value.market_snapshot_provider = SimpleNamespace(_fetch_task=task)
     elif channel == "reader":
-        instance._reader = SimpleNamespace(_pending={SYMBOL: task})
+        instance._reader = CandleSourceReader(value)
+        instance._reader._pending[SYMBOL] = task
     try:
         result = await asyncio.wait_for(_run_fake_cycle_ready(value), 4.)
         assert result["updated"] is False
@@ -402,7 +406,53 @@ async def test_final_wait_inspects_a_new_underlying_read_after_its_wrapper_finis
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("channel", ["source", "provider"])
+@pytest.mark.parametrize("outcome", ["observed", "failed", "stalled"])
+async def test_fake_startup_settles_market_fill_read_before_warmup(tmp_path, outcome):
+    from tools.run_fake_live import _start_fake_bot
+
+    instance = SimpleNamespace(_quote_tasks={}, _discard_quote_tasks=set())
+    bot = SimpleNamespace(_hsl_live=instance)
+    release = asyncio.Event()
+    phases = []
+
+    async def read():
+        await release.wait()
+        if outcome == "failed":
+            raise ValueError("bad fill receipt")
+        phases.append("observed")
+
+    async def init_markets():
+        instance._fill_task = asyncio.create_task(read())
+        if outcome != "stalled":
+            release.set()
+
+    async def start_bot():
+        await bot.init_markets()
+        phases.append("warmup")
+
+    bot.init_markets, bot.start_bot = init_markets, start_bot
+    try:
+        if outcome == "observed":
+            await _start_fake_bot(bot, None)
+            assert phases == ["observed", "warmup"]
+        elif outcome == "failed":
+            with pytest.raises(ValueError, match="bad fill receipt"):
+                await _start_fake_bot(bot, None)
+            assert not phases
+        else:
+            with pytest.raises(RuntimeError, match="cannot advance"):
+                await _start_fake_bot(bot, tmp_path / "snapshots")
+            assert not phases and not instance._fill_task.done()
+            incomplete = json.loads((tmp_path / "incomplete.json").read_text())
+            assert incomplete["reason"] == "input_acquisition_pending"
+        assert bot.init_markets is init_markets
+    finally:
+        release.set()
+        await asyncio.gather(instance._fill_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel", ["source", "source_cache", "provider"])
 @pytest.mark.parametrize("finishes", [False, True])
 async def test_skipped_initial_cycle_settles_or_refuses_boot_inputs_without_trading(
     monkeypatch, channel, finishes, tmp_path
@@ -423,6 +473,8 @@ async def test_skipped_initial_cycle_settles_or_refuses_boot_inputs_without_trad
     provider = SimpleNamespace(_fetch_task=task if channel == "provider" else None)
     if channel == "source":
         instance._source_task = task
+    elif channel == "source_cache":
+        instance._source_cache_task = task
     value = SimpleNamespace(_hsl_live=instance, market_snapshot_provider=provider)
     client = FakeCCXTClient(_scenario())
     initial_index = client.current_index
@@ -556,3 +608,294 @@ async def test_fill_projection_requires_the_actual_new_same_bar_observation(cros
         for index, receipt in enumerate(created):
             for kind in ("fill_start", "fill_end"):
                 assert value._hsl_fact_clock_projector(kind, receipt, NOW) == initial + index*60_000
+
+
+@pytest.mark.asyncio
+async def test_late_sources_coalesce_without_replacing_current_receipts_or_pacing():
+    clock = [0.0]
+    value = bot()
+    value.get_exchange_time = lambda: NOW
+    instance = Owner(value)
+    instance._schedule_clock = lambda: clock[0]
+    started, release = asyncio.Event(), asyncio.Event()
+    reads = []
+
+    async def acquire(symbol, *, allow_remote_fetch, **kwargs):
+        reads.append((symbol, allow_remote_fetch))
+        if allow_remote_fetch and not release.is_set():
+            started.set()
+            await release.wait()
+        return Sources((), (), 0)
+
+    instance._reader = SimpleNamespace(acquire=acquire, can_overlap_batches=lambda: True)
+    instance.schedule_sources(["A", "B"])
+    task = instance._source_task
+    await asyncio.wait_for(started.wait(), 1)
+    assert set(instance.sources) == {"A", "B"}
+    clock[0] = 9.0
+    instance.schedule_sources(["A", "C"])
+    cache_task = instance._source_cache_task
+    instance.schedule_sources(["A", "C", "D"])
+    assert instance._source_cache_task is cache_task
+    await cache_task
+    instance.schedule_sources(["A", "C", "D"])
+    await instance._source_cache_task
+    assert instance._source_task is task and not task.done()
+    assert reads == [
+        ("A", False), ("B", False), ("A", True), ("C", False), ("D", False)
+    ]
+    release.set()
+    await task
+    assert reads[5:] == [("B", True)]
+    receipt = instance.sources["A"]
+    clock[0] = 59.9
+    for _ in range(3):
+        instance.schedule_sources(["A", "C", "D"])
+        await instance._source_cache_task
+    assert set(instance.sources) == {"A", "C", "D"}
+    assert instance.sources["A"] is receipt
+    assert len(reads) == 6
+    clock[0] = 60.0
+    instance.schedule_sources(["A", "C", "D"])
+    await instance._source_task
+    assert reads[6:] == [("A", True), ("C", True), ("D", True)]
+    instance.schedule_sources([])
+    assert instance._next_sources == 120.0
+
+
+def test_source_projection_precedes_permission_filter_and_tracks_current_tape():
+    from test_hsl_inputs import event
+    from live.hsl_runtime import history_start_ms
+
+    value = bot()
+    value.get_exchange_time = lambda: NOW
+    start = history_start_ms(value, NOW)
+    events = [
+        event(id="old", symbol="OLD", timestamp=start - 1),
+        event(id="current", symbol="CURRENT", timestamp=start),
+        event(id="later", symbol="FUTURE", timestamp=NOW + 1),
+        event(id="", symbol="UNDATED", timestamp=NOW),
+    ]
+    scans = []
+
+    def get_events(*, start_ms):
+        scans.append(start_ms)
+        return events
+
+    value._pnls_manager.get_events = get_events
+    value._hsl_fill_observation = observe_fills(value, (NOW - 10, NOW))
+    value.open_orders = {"ORDER": [{"position_side": "long"}]}
+    cohorts = []
+
+    def project():
+        capture(
+            value, {}, {}, symbols={"long": ["FLAT"], "short": []},
+            now_ms=NOW, utc_now_ms=NOW, max_current_age_ms=10_000,
+            target=("FLAT", "long"), use_observed_fills=True,
+            on_source_symbols=cohorts.append,
+        )
+
+    project()
+    events[1] = replace(events[1], symbol="CORRECTED")
+    project()
+    events[1] = replace(events[1], timestamp=start - 1)
+    project()
+    assert cohorts == [[SYMBOL, "CURRENT"], [SYMBOL, "CORRECTED"], [SYMBOL]]
+    assert scans == [start] * 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side", ["long", "short"])
+async def test_cached_exit_can_revoke_queued_entry_during_unrelated_remote_read(monkeypatch, side):
+    import utils
+    from test_hsl_inputs import event
+
+    monkeypatch.setattr(utils, "utc_ms", lambda: NOW)
+    minute = 60_000
+    fills = []
+    value = bot(side=side, events=fills)
+    value.get_exchange_time = lambda: NOW
+    value.positions = {}
+    value.approved_coins_minus_ignored_coins = {"long": {SYMBOL}, "short": {SYMBOL}}
+    value._live_market_snapshot_max_age_ms = lambda: 10_000
+    value.config["bot"][side]["risk"]["hsl"].update(
+        drawdown_fraction_ema_span_minutes=12.0, cooldown_after_red_minutes=10.0,
+    )
+    for surface in ("balance", "positions", "open_orders"):
+        value._ensure_freshness_ledger().stamp(surface, now_ms=NOW)
+    owner = Owner(value)
+    started, release = asyncio.Event(), asyncio.Event()
+    reads = []
+    sign = 1 if side == "long" else -1
+    price = 100.0 - sign * 10
+
+    async def read(symbol, **kwargs):
+        reads.append((symbol, kwargs["allow_remote_fetch"]))
+        if kwargs["allow_remote_fetch"]:
+            started.set()
+            await release.wait()
+        if symbol != SYMBOL:
+            return []
+        rows = []
+        for i in range(26, 0, -1):
+            p = price if i < 25 else 100.0
+            rows.append(dict(ts=NOW - i * minute, o=p, h=p, l=p, c=p))
+        return rows
+
+    value.cm = SimpleNamespace(exchange=SimpleNamespace(timeframes={"1m": 1}), get_candles=read)
+    owner.schedule_sources(["OTHER"])
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        for key, minutes, qty, px, pnl in (
+            ("open", 25, sign * 10, 100.0, 0.0),
+            ("exit", 1, -sign * 10, price, -100.0),
+        ):
+            fills.append(event(
+                id=key, timestamp=NOW - minutes * minute + 100, position_side=side,
+                qty=qty, price=px, pnl=pnl, side="buy" if qty > 0 else "sell",
+                c_mult=1.0, fee_paid=0.0, pb_order_type="",
+            ))
+        value._hsl_fill_observation = observe_fills(value, (NOW, NOW))
+        wave = owner.capture(on_source_symbols=owner.schedule_sources)
+        order = dict(symbol=SYMBOL, position_side=side)
+        owner.bind(wave, (), [order])
+        assert wave.permission(SYMBOL, side)[0] == "normal"
+        assert owner.admit(order)
+        await asyncio.wait_for(owner._source_cache_task, 1)
+        assert not owner._source_task.done()
+        assert reads == [("OTHER", False), ("OTHER", True), (SYMBOL, False)]
+        assert owner.capture().permission(SYMBOL, side)[0] == "halted"
+        assert not owner.admit(order)
+    finally:
+        release.set()
+        await asyncio.gather(*owner.pending_tasks())
+
+
+def test_new_cache_members_follow_held_then_latest_in_window_fill_across_sides():
+    from test_hsl_inputs import event
+
+    # The most recent valid observation is on the other side. Neither
+    # list order nor a future observation gives the older symbol priority.
+    value = bot(events=[
+        event(id="a", symbol="AAA", timestamp=NOW - 30),
+        event(id="future", symbol="AAA", timestamp=NOW + 1),
+        event(id="z", symbol="ZZZ", timestamp=NOW - 40),
+        event(id="short", symbol="ZZZ", timestamp=NOW - 10, position_side="short"),
+        event(id="old", symbol="ZZZ", timestamp=NOW - 50, position_side="short"),
+    ])
+    cohorts = []
+    capture(
+        value, {}, {}, symbols={"long": [], "short": []}, now_ms=NOW,
+        utc_now_ms=NOW, max_current_age_ms=10_000, on_source_symbols=cohorts.append,
+    )
+    assert cohorts == [[SYMBOL, "ZZZ", "AAA"]]
+
+
+@pytest.mark.asyncio
+async def test_cache_failure_is_owned_while_remote_refresh_is_blocked():
+    value = bot()
+    value.get_exchange_time = lambda: NOW
+    owner = Owner(value)
+    started = asyncio.Event()
+
+    async def read(symbol, **kwargs):
+        if kwargs["allow_remote_fetch"]:
+            started.set()
+            await asyncio.Event().wait()
+        if symbol == "NEW":
+            raise ValueError("broken local producer")
+        return []
+
+    value.cm = SimpleNamespace(exchange=SimpleNamespace(timeframes={"1m": 1}), get_candles=read)
+    owner.schedule_sources(["OLD"])
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        owner.schedule_sources(["OLD", "NEW"])
+        assert owner._source_cache_task in owner.pending_tasks()
+        await asyncio.wait([owner._source_cache_task], timeout=1)
+        with pytest.raises(ValueError, match="broken local producer"):
+            owner.poll_inputs()
+        with pytest.raises(ValueError, match="broken local producer"):
+            owner.schedule_sources([])
+    finally:
+        tasks = owner.pending_tasks()
+        owner.cancel_inputs()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    assert not owner.pending_tasks()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arrival", ["during_first", "between", "during_second"])
+async def test_resistant_remote_reads_cannot_consume_local_attempt_or_erase_cached_tapes(
+    arrival,
+):
+    value = bot()
+    value.get_exchange_time = lambda: NOW
+    owner = Owner(value)
+    owner._schedule_clock = lambda: 0.0
+    release, started, second = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    first_done = asyncio.Event()
+    overlap_first = arrival == "during_first"
+    calls = []
+
+    async def read(symbol, *, allow_remote_fetch, **kwargs):
+        calls.append((symbol, allow_remote_fetch))
+        if symbol == "A" and allow_remote_fetch:
+            started.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                await release.wait()
+        if (symbol == "B" and allow_remote_fetch and arrival == "during_second") or (
+            symbol == "C" and overlap_first
+        ):
+            second.set()
+            await release.wait()
+        return [dict(ts=NOW - 3_600_000, o=1, h=1, l=1, c=1)]
+
+    class Reader(CandleSourceReader):
+        async def acquire(self, symbol, **kwargs):
+            if symbol == "A" and kwargs["allow_remote_fetch"]:
+                kwargs["timeout_seconds"] = 0.05
+            result = await super().acquire(symbol, **kwargs)
+            if symbol == "A" and kwargs["allow_remote_fetch"]:
+                if arrival == "between":
+                    # Schedule the new cache batch just before B requests
+                    # the same four slots left by A's resistant reads.
+                    owner.schedule_sources(["A", "B", "C"])
+                first_done.set()
+            return result
+
+    manager = SimpleNamespace(exchange=None, get_candles=read)
+    reader = owner._reader = Reader(manager, observation_clock=lambda: NOW)
+    cohort = ["A", "B"]
+    owner.schedule_sources(cohort)
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        original = owner.sources["A"].tapes
+        assert len(original) == 4
+        if arrival == "during_second":
+            await asyncio.wait_for(second.wait(), 1)
+        if arrival != "between":
+            owner.schedule_sources([*cohort, "C"])
+        if overlap_first:
+            await asyncio.wait_for(second.wait(), 1)
+            await asyncio.wait_for(first_done.wait(), 1)
+            assert all(a is b for a, b in zip(original, owner.sources["A"].tapes, strict=True))
+            assert owner.sources["A"].failures
+        else:
+            await asyncio.wait_for(first_done.wait(), 1)
+            await asyncio.wait_for(owner._source_cache_task, 1)
+            assert "C" not in owner.sources
+        if arrival != "between":
+            assert reader.pending_reads == 8
+    finally:
+        release.set()
+        await asyncio.gather(*owner.pending_tasks())
+    owner.schedule_sources([*cohort, "C"])
+    await owner._source_cache_task
+    assert len(owner.sources["C"].tapes) == 4
+    assert calls.count(("B", True)) == 4
+    assert calls.count(("C", False)) == 4
+    assert ("C", True) not in calls
+    assert reader.pending_reads == 0

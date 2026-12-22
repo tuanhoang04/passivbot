@@ -29,6 +29,7 @@ from config.runtime_compile import compile_runtime_config
 from exchanges.fake import FakeCCXTClient, load_fake_scenario
 from fill_events_manager import FillEvent, FillEventCache
 from live.event_bus import LiveEvent, LiveEventContext, LiveEventPipeline
+from live.hsl_live import history_tasks
 from live.state_refresh import AuthoritativeSurfaceUnavailable
 from logging_setup import configure_logging
 import passivbot as passivbot_mod
@@ -798,8 +799,7 @@ def _fake_quote_input_tasks(bot, instance):
 def _fake_input_tasks(bot, instance):
     reader = getattr(instance, "_reader", None)
     return list(dict.fromkeys(task for task in (
-        getattr(instance, "_fill_task", None),
-        getattr(instance, "_source_task", None),
+        *history_tasks(instance),
         *_fake_quote_input_tasks(bot, instance),
         *getattr(reader, "_pending", {}).values(),
     ) if task is not None))
@@ -810,9 +810,7 @@ def _raise_fake_input_failures(bot, instance, tasks):
     from ccxt.base.errors import NetworkError
 
     quote_tasks = set(instance._quote_tasks.values()) | instance._discard_quote_tasks
-    direct = quote_tasks | {
-        getattr(instance, "_fill_task", None), getattr(instance, "_source_task", None)
-    }
+    direct = quote_tasks.union(history_tasks(instance))
     for task in tasks:
         if not task.done() or task not in direct or (task.cancelled() and task in quote_tasks):
             continue
@@ -837,8 +835,7 @@ async def _settle_fake_startup_inputs(bot, summaries, snapshot_dir):
     from live.hsl_live import owner
 
     instance = owner(bot)
-    # Skipping the initial trading cycle does not permit acquisitions started
-    # during bot preparation to straddle the first scenario-clock advance.
+    # Finish already-started reads without advancing scenario time or trading.
     for _ in range(8):
         tasks = _fake_input_tasks(bot, instance)
         _raise_fake_input_failures(bot, instance, tasks)
@@ -853,6 +850,23 @@ async def _settle_fake_startup_inputs(bot, summaries, snapshot_dir):
         dict(input_acquisition_pending=any(not task.done() for task in tasks)),
         summaries, snapshot_dir,
     )
+
+
+async def _start_fake_bot(bot, snapshot_dir):
+    # The first usable warmup capture can retain an unknown fill interval
+    # when market initialization's fill read loses a wall-clock race.
+    init_markets = bot.init_markets
+
+    async def init_and_settle(*args, **kwargs):
+        result = await init_markets(*args, **kwargs)
+        await _settle_fake_startup_inputs(bot, [], snapshot_dir)
+        return result
+
+    bot.init_markets = init_and_settle
+    try:
+        await bot.start_bot()
+    finally:
+        bot.init_markets = init_markets
 
 
 async def _run_fake_bot(
@@ -1232,9 +1246,9 @@ async def _run_fake_case(
         _prime_fake_fill_cache(bot, bot.cca)
         _prime_fake_candles(bot, bot.cca)
         _install_runtime_overrides(bot, scenario)
-        await bot.start_bot()
-        bot.debug_mode = False
         snapshot_dir = (output_dir / "snapshots") if snapshot_each_step else None
+        await _start_fake_bot(bot, snapshot_dir)
+        bot.debug_mode = False
         if snapshot_dir is not None:
             snapshot_dir.mkdir(parents=True, exist_ok=True)
         step_summaries = await _run_fake_bot(

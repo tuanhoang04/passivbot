@@ -5,13 +5,41 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Keep a held entry eligible when current RMS is unavailable and every possible score gives the same cooldown and order-count decision. Entries still defer if the score can change timing or grid staging, timing is unproven, or a partial fill needs evaluation. Confirmed history with no increase throughout the maximum cooldown proves expiry even after restart.
+
+- Fix false `strategy.held_entry_availability` warnings when only a close defers on a flat price range and a running cooldown leaves no entry. The warning now follows the actual entry decision and identifies RMS only when it caused the deferral.
+
+- Cancel a conflicting entry before repricing the only resting strategy close when the replacement keeps or increases coverage without spending loss headroom. If the position is already uncovered, clear the entry blocking its close ahead of unrelated reprices. Each replacement still waits for confirmation and a fresh plan.
+
+- Keep concurrent candle requests spaced after a slow response frees a request slot. Queued reads also respect rate-limit backoff that begins while they wait, even without a concurrency cap.
+
+- Avoid interrupting independent live cancellations when the exchange confirms an exact [zero-fill cancellation](docs/live.md#cancellation-updates) with zero remaining quantity. Conflicting execution evidence still triggers a full account and fill refresh.
+
+- Start a due fill confirmation as soon as position settling and the previous read allow it, avoiding an extra polling interval before the bot can act on a changed position.
+
+- Live [Hard Stop Loss](docs/equity_hard_stop_loss.md#live-reconstruction-and-availability) checks local candles for newly held symbols and symbols found in fill history without waiting for the next one-minute remote refresh. New symbols can use cached candles during an ongoing remote refresh. Local checks prioritize held symbols and then recent fills. An empty startup pass no longer delays the first refresh. The offline fake runner also settles pending startup reads before candle warmup for repeatable HSL traces.
+
+- Avoid replaying and rewriting unchanged Bybit fills when only the trade history page cursor changes.
+
+- Keep the remaining quantity of a partially filled live limit order when the strategy still wants it and current risk limits permit it. This includes trailing orders whose own fills would otherwise reset the signal. Only the exact resting entry can continue through its own [entry cooldown](docs/adaptive_entry_cooldown.md#partially-filled-limit-orders).
+
+- Keep bounded live EMA tail projections available when only older, optional bootstrap history is missing, including on fresh Hyperliquid caches. Check each span independently so truncated WEEX history cannot supply a long EMA and valid shorter spans remain available.
+
+- Defer repeat live entries for up to five minutes when an acknowledged order disappears and position or fill data may still be stale. The hold covers one position side in hedge mode and both directions on the symbol in one-way mode. Closes, cancellations and independent entries remain eligible.
+
+- Give ordinary planning another chance after HSL protection when slow account reads outlast quotes. Discard late recovery plans if their account snapshot expires. [Planning can still stall](docs/troubleshooting.md#ordinary-planning-stalls-during-slow-account-reads) when full preparation takes 3.5 seconds and account reads take 12 seconds or more at the default execution delay. After five minutes of repeated expiry the bot reports an error and keeps running protection.
+
+- Back off Bybit entries for 60 seconds on the affected symbol and position side after an insufficient available balance rejection (`110007`). Repeated rejections no longer trigger bot-wide restarts or stops. Closes remain eligible.
+
+- Fix Trailing Martingale GPU entry drift during long price EMA warmups. Directional NVIDIA CUDA replays with ordinary market orders disabled also retain higher precision for passive fills and portfolio exposure limits, preventing eligible quantity steps from being lost near the cap.
+
 - Add `cagr_fraction_strategy_equity_median` to backtests, optimizer scores and limits. It annualizes the median return over rolling UTC windows. Set `backtest.median_window_days` once per campaign (default 30). Existing default objectives are unchanged.
 
 - Avoid cancelling a smaller resting strategy close when a temporarily unavailable realized-loss budget blocks the larger proposal at exactly the same price.
 
 - Refresh the long-only EMA Anchor example with updated order sizing, price offsets, Forager weights, entry cooldown and loss gate. The example now uses 37 coins, a 60-day minimum coin age and a 900-day half-life for weighted backtest metrics.
 
-- Keep held hourly log-range EMAs available during a late hour rollover when all 60 completed minutes are observed. The temporary calculation leaves native candle and EMA caches unchanged.
+- Keep held hourly log-range EMAs available during a late hour rollover when all 60 completed minutes are observed, including after an hourly request times out. Covered spans remain available when a longer span lacks history. The temporary calculation leaves native candle and EMA caches unchanged.
 
 - Reduce RAM for large, ordered candle gap histories without changing cache files or retry behavior. Routine live memory events now include available proportional memory, swap and retained row counts without extra console output.
 

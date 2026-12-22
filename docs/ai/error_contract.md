@@ -124,10 +124,30 @@ cancellations may proceed from the same current plan when every priority close w
 submission or explicitly rejected. An acknowledged or uncertain submission retains the confirmation
 barrier.
 
-An acknowledged limit create or a clean cancel with no fill evidence requires fresh open orders,
-not fresh fills. A reported filled quantity is authoritative; without one, remaining different
-from amount is fill evidence. These outcomes require balance, positions, open orders and fills:
-- unacknowledged, raised or fill-bearing outcomes
+Rank ordinary cancellations before selecting independent scopes and applying capacity.
+Keep priority for close withdrawals, size reductions, partial closes, unproven
+replacements and mode-required entry retirements (panic, active entry cancellation
+and the authorized manual EMA exception). Next clear entries blocking an eligible uncovered
+close. For a confirmed sole resting strategy limit and a single replacement of the
+same role and position side, cancel conflicting entries before the close when neither
+close spends loss headroom and the replacement covers at least the resting quantity.
+A reprice without a conflicting entry shares priority with those entry cancellations.
+Preserve market-distance order within each tier. All planned cancels, including unsent
+ones, still count toward the same-scope barrier. Ordering grants no permission to keep
+an order, create a replacement or reuse a previous plan. Dedicated protection retains
+its own precedence.
+
+An acknowledged limit create or a clean cancel with no fill evidence normally requires
+only fresh open orders. Check cumulative execution against raw fill fields and remaining quantity.
+A last fill increment may be smaller than the cumulative fill. A terminal cancellation can
+retire all leaves without execution. Accept zero leaves as consistent with zero execution
+only with an explicit zero filled quantity. Without a reported total, a difference between
+amount and remaining requires full confirmation. Missing quantities alone prove nothing.
+
+The following outcomes require balance, positions, open orders and fills.
+
+- unacknowledged, raised or fill-bearing outcomes, including cancellation of a known partial
+- invalid or contradictory quantity evidence
 - replies that carry an ID but report a failed, filled, or contradictory state or symbol/identity
 - market, panic and risk-critical creates
 - creates or cancels of closes that can spend realized-loss headroom, and unstuck closes
@@ -147,6 +167,56 @@ confirmation, as do positions that changed without a fill refresh. A WebSocket o
 order or account update requires full confirmation. An exact echo of a create still awaiting its
 reply or batch record is a self-echo; a conflicting client ID or an unacknowledged reply ends that. While only an open-order confirmation is
 unmet, the live owner waits at most one second before its next protective read.
+
+Successful reads can still show the pre-fill position and no fills. Track acknowledged entries
+by symbol and exact order identity beyond the first open-order proof, including orders that were
+visible before disappearing. Include identified creates that partially filled before cancellation
+or expiry. On Lighter, retain positive execution evidence from the identified inactive order
+even if CCXT classifies the remaining quantity as rejected. This cannot turn a failed create
+into an accepted write. Starting with the first unexplained absence, defer new entries in the exchange position
+scope before capacity selection and at transport. In hedge mode this is one side of the symbol.
+In one-way mode it covers both directions. Leave cancellation, close and independent entry
+admission intact. Cooldown settings and pending or repeated successful fill refreshes cannot
+independently clear the deferral.
+
+An exact resting zero-fill row (including the post-only exception above) or a consistent
+partial row ends that absence. Keep tracking the order and retain fill evidence in case it
+disappears again. A terminal zero-fill cancel resolves on subsequent absence. Accept consistent
+raw and normalized cancellation states, including Bybit partial cancellation reported as
+closed. Pending cancellation and contradictory quantities cannot establish a terminal fill.
+A cancel reporting less than an observed execution, including an explicit zero, cannot use
+the sparse-cancel exception. A zero-fill open order with inconsistent remaining quantity
+cannot use the post-only exception. A confirmed full execution reflected in the position
+supersedes a smaller cancel quantity.
+A connector-confirmed targeted cancel with sparse fields can use the last explicit resting
+quantity when no disappearance intervened. Never settle below the largest consistent cumulative
+execution seen in a create reply, cancel reply, resting order or matched fill history. A stale
+zero before disappearance cannot erase a known partial. Wait for a fill fetch started after
+the latest cancel reply and any later sighting, including conflicting rows, even for zero fill. Discard earlier
+cancellation evidence when the exact order returns after an absence, reports a full or
+inconclusive execution, or contradicts an explicit terminal quantity. Retain the execution
+evidence and require a new cancellation or a confirmed full fill to settle before expiry.
+An omitted reply ID is acceptable if the connector confirms the target and no ID conflicts.
+Preserve full confirmation for venues that require it. Without resting evidence,
+a sparse cancel with no sign of a fill requires three distinct covered open-order and fill
+refresh pairs without matching or ambiguous activity. When a venue confirms only removal,
+require three covered pairs for both zero and partial execution. Each must agree on the exact
+matched quantity with no ambiguous fills. A changed or missing partial, a conflicting fill,
+or a position that disagrees with the partial restarts the count. A confirmed full fill settles
+normally. Unresolved absences keep periodic fill polling on its active cadence.
+
+For a fill, require exact order fills totaling the order quantity or the canceled partial
+quantity. After a sparse cancel of a known resting order, include additional matched fills that
+raced cancellation. Require post-write position and fill reads and satisfy pending confirmations.
+Compare the position change with net contract fills, including closes. Use the recent trade IDs
+known at the position read to exclude previously observed fills in the 60-second overlap before
+submission. Absolute reconstructed fill size can have a contract multiplier or incomplete opening
+history. Scan unchanged history once for newly acknowledged orders to cover early fills.
+
+At the first open-order refresh at or after 300 seconds of unresolved absence, report degraded
+expiry and release this check. A longer lag can still permit a duplicate. The in-memory evidence
+survives internal bot replacement and resets on process restart. It grants no trading permission
+and never substitutes an order or position for current exchange facts and Rust intent.
 
 One confirmed ordinary Rust plan may submit a bounded serial wave of cancels or
 limit creates. Admit one write per independent exchange position scope, using
@@ -296,6 +366,20 @@ refreshed. Direct protective planning scopes this known input failure to unavail
 inputs. Never renew the captured facts or extend their freshness limits; unrelated structural
 failures and malformed native output continue to propagate to their existing failure boundary.
 
+Repeated prepared quote or strategy expiry in the HSL-enabled handoff triggers
+[bounded recovery](features/equity_hard_stop_loss.md). Count missed quote-retry
+minutes too. During an active episode, count a previously observed account
+snapshot expiring during preparation or consumption, even if a newer refresh
+finishes before the owner collects the task. Missing or future timestamps
+and pending confirmations, including fills, do not qualify as account expiry.
+Count the initial expiry and its same-pass recovery at most once. Keep this count independent
+of the churn exception for scoped closes. Ordinary acceptance, interrupted account
+reads, acquisition outages and account confirmation waits end the expiry episode.
+Warn on the third unresolved expiry. At or beyond five minutes from the first expiry
+(minimum three expiries), emit an error on the next failed handoff. Repeat at most
+once per five minutes of continued expiry. Keep running protection and ordinary
+recovery without consuming the restart budget. Never trade on an expired cohort.
+
 A failed urgent candle refresh is therefore an availability observation, not an account-wide
 planning barrier. Live Python may explicitly mark a symbol's known missing EMA inputs or one
 position side's trailing extrema as unavailable. Rust remains strict by default, including
@@ -424,7 +508,9 @@ failed-batch restart counter and event delivery. An acknowledged create or an au
 open order/fill matching the exact submitted symbol and client ID clears the failure streak.
 Internal replacements of the bot preserve the streak for the current process. Cancellation
 and read outcomes do not advance or clear it. Skipped and never-submitted orders are excluded.
-Bitget UTA entry code 25203 is handled by its scoped margin backoff and is excluded from the streak.
+Bybit entry code 110007 and Bitget UTA entry code 25203 use scoped margin backoff.
+These definitive entry rejections neither advance nor clear the streak and do not consume
+the hourly restart budget.
 
 A failed create at least 60 minutes after the first failure is fatal if five or more creates
 have failed in the streak. An inconclusive transport result or missing acknowledgement can
@@ -481,6 +567,7 @@ violate an explicit ownership or safety policy.
 
 | Input/path | Default | Allowed fallback | Required evidence |
 |---|---|---|---|
+| Optional [working-limit evidence](features/strategy_runtime.md#working-limit-remainders) | No continuation without proof | Use ordinary factual planning on missing history, ambiguous attribution or an unverified basis. New working progress may lead both positions and fills. Bound the affected ordinary write hold to 15 seconds, preserve dedicated protection, and do not renew it for unchanged leaves. A stale bound order invalidates that decision. Malformed Rust bindings are fatal. | `order.partial_fill`, restart, ambiguity, settling and stale-order tests |
 | Rust ideal-order batch | Fatal before reconciliation | None | Producer-boundary regression test |
 | Exchange fetch methods | Propagate | None in fetch method | Caller policy tests |
 | Live market quote snapshots | Fail closed (`MarketSnapshotUnavailable`) | Bounded sequential per-symbol ticker fallback on transient primary bulk or symbol-batch failure only when the venue supplies valid native quotes (generic CCXT requires native market ID match and positive finite `bid`, `ask`, and `last` with `bid <= ask`; Binance `bookTicker` uses the venue's native `bid`/`ask` midpoint as `last`, matching its primary bulk policy; venues whose single-ticker responses lack real book quotes, such as WEEX and Lighter, opt out); capped at 20 symbols per failed primary wave and serialized (`asyncio.Lock`) with immediate propagation of exchange-directed backoffs (`RateLimitExceeded`, `DDoSProtection`, `OnMaintenance`, `InvalidNonce`, or positive `Retry-After`) to the bot owner, requiring valid age-eligible local receipts, and recovering per affected symbol when primary fetches return usable quotes | `market.snapshot_fallback` events (`used` / `blocked` / `recovered` with consecutive count, console-throttled on unchanged repeats), `docs/ai/generated/live_event_registry.md`, and regression tests |

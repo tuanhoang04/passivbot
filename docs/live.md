@@ -18,10 +18,19 @@ Exchange-specific setup is available for [Lighter](exchanges/lighter.md),
 [Hyperliquid](hyperliquid_guide.md), including [stock perpetuals](stock_perps.md).
 For HSL-enabled deployments, follow the [HSL live checklist](hsl_live_validation.md).
 
+## Candle request pacing
+
+Concurrent candle reads share the bot's exchange-specific pacing and rate-limit
+backoff. Increasing `live.startup.warmup_concurrency` can overlap slow responses,
+but queued requests still wait for the next permitted start. Queue time counts
+toward the candle acquisition budget.
+
 ## Hourly strategy inputs
 
 If the newest hourly candle is late, a held symbol can use the full set of 60 observed
 minutes for its hourly log-range EMA during the first two minutes after the hour.
+If the hourly request times out, the bot checks local history once without extending
+the request budget. A missing longer span leaves covered shorter spans available.
 The next read checks for the native candle again. Look for `held_hour_rollups` in
 `ema.fallback_used` events. Missing or synthetic minutes cannot supply this preview.
 
@@ -112,12 +121,52 @@ If you see this stop condition, first check for:
 - another host or VPS using the same exchange user / API key
 - an old bot instance that was restarted elsewhere and is still running
 
+## Cancellation updates
+
+An exchange can report zero remaining quantity when it cancels an unfilled order.
+If the private order stream also reports zero filled and the update matches the bot’s
+cancellation, the bot can continue independent writes while it waits for the next
+open-order snapshot to confirm removal. A partial fill, conflicting quantities or
+uncertain identity still trigger a full account and fill refresh.
+
+## Missing entry orders
+
+An exchange can acknowledge an entry and then omit it from open orders before its fill and
+position update arrive. Passivbot pauses new entries for up to five minutes from the first
+unexplained absence, even with entry cooldown disabled. In hedge mode this affects only that
+side of the symbol. In one-way mode it affects both directions on the symbol. Closes,
+cancellations and independent entries keep their usual checks.
+
+Look for `execution.entry_confirmation` events. A matching resting order, confirmed cancellation
+or matching fills reflected in the position can end the wait early. An unresolved absence keeps
+fill polling on its active schedule. When an exchange omits canceled quantities, a successful
+targeted cancel can use the reported resting quantity after a fill check started after the
+latest cancel reply and any later sighting. The bot retains the largest confirmed fill even
+if later order or fill data shows less. If the order disappears and then returns, a
+subsequent disappearance needs a new cancellation or confirmation of a full fill.
+On Lighter, the bot checks reported partial fills even if the remaining quantity was rejected.
+A Lighter cancel confirms only removal. For an unfilled or partially filled entry, three consecutive
+order and fill refreshes must agree on the executed quantity. If the position disagrees with a
+partial fill, the count starts over. A fill racing a cancel may
+still arrive late. An order removed by the venue without a matching cancel or fill, including a
+late post-only rejection, can pause entries for the full five minutes.
+
+An `expired` warning means the next eligible plan can proceed using current exchange data.
+Check the exchange's order and fill history if this recurs. A process restart loses this
+in-memory check.
+
 ## Stops after order creation failures
 
 The bot exits with status 1 after sustained create failures or an explicit Hyperliquid
 API-wallet rejection. See the `execution.create_health` event for the stop reason.
-Bitget UTA insufficient-margin entry rejections use a 60-second backoff per symbol and
-position side and are excluded from the failure streak.
+
+Bybit `110007` (insufficient available balance) and Bitget UTA `25203` (insufficient
+margin) pause entries for the affected symbol and position side for 60 seconds.
+These entry rejections count toward neither the restart budget nor the sustained
+failure streak. Closes and cancellations remain eligible. The bot checks the current
+plan again after the delay. If warnings persist, check available margin, including
+margin reserved by open orders.
+
 A supervisor configured to restart on failure can still launch another process. Configure
 a restart delay and a retry limit so a persistent authorization failure does not cause
 an endless restart loop.

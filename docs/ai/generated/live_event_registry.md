@@ -57,6 +57,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `execution.create_sent`
 - `execution.create_skipped`
 - `execution.create_succeeded`
+- `execution.entry_confirmation`
 - `execution.min_cost_attribution`
 - `fill.corrected`
 - `fill.ingested`
@@ -85,6 +86,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `order.churn_evidence`
 - `order.close_replacement_timing`
 - `order.malformed_open_orders`
+- `order.partial_fill`
 - `order.resting_close_preserved`
 - `order_wave.completed`
 - `order_wave.started`
@@ -180,6 +182,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `authoritative_confirmation_timeout`
 - `balance_changed`
 - `batch_capacity`
+- `cancel_admission_denied`
 - `cancel_batch_capacity`
 - `candle_disk_flush_completed`
 - `candle_disk_load_completed`
@@ -194,6 +197,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `current_balance_unavailable`
 - `ema_fallback_used`
 - `entry_cooldown_position_delta`
+- `entry_order_missing`
 - `exchange_acknowledged`
 - `exchange_config_refresh`
 - `exchange_config_refresh_failed`
@@ -260,6 +264,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `order_churn_history`
 - `order_churn_market_data_unavailable`
 - `order_write_signer_rejected`
+- `ordinary_cancel_wave_stopped`
 - `ordinary_create_wave_stopped`
 - `pending_exchange_config`
 - `periodic_health_summary`
@@ -267,6 +272,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `pipeline_closing`
 - `pre_create_market_snapshot_unavailable`
 - `pre_create_planning_snapshot_invalid`
+- `prepared_inputs_expired`
 - `queue_full`
 - `ranking_features_unavailable`
 - `realized_close_admission_deferred`

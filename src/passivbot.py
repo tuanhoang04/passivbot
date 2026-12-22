@@ -68,8 +68,10 @@ from fill_events_manager import (
 from live import (
     candle_ws,
     close_replacement_diagnostics,
+    entry_confirmation,
     executor,
     held_entry_availability,
+    partial_context,
     market_data,
     planning_gates,
     reconciler,
@@ -233,6 +235,7 @@ class _OrchestratorPreparation:
     # (symbol, pside) pairs held when the EMA bundle was requested. Held sides
     # need close and unstuck inputs that a flat side does not request.
     held_position_sides: frozenset[tuple[str, str]] = frozenset()
+    close_ema_valid_until_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -7747,7 +7750,7 @@ class Passivbot:
         return await executor.execute_orders_parent(self, orders)
 
     async def execute_cancellations_parent(self, orders: [dict]) -> [dict]:
-        """Submit a batch of cancellations, prioritising reduce-only orders."""
+        """Submit ranked cancellations within the active wave and batch limits."""
         return await executor.execute_cancellations_parent(self, orders)
 
     def log_order_action(
@@ -8998,6 +9001,7 @@ class Passivbot:
 
         expected_io = (NetworkError, OSError, OhlcvFetchError)
         anchors = self._get_last_position_change_anchors()
+        earlier = partial_context.preload_starts(self, anchors)
         requests = []
         for symbol, sides in anchors.items():
             starts = []
@@ -9011,6 +9015,8 @@ class Passivbot:
                     # Truncated history cannot confirm this fill. Load the fallback window.
                     timestamp = state.first_observed_ms
                 starts.append((timestamp // ONE_MIN_MS + 1) * ONE_MIN_MS)
+            if symbol in earlier:
+                starts.append((earlier[symbol] // ONE_MIN_MS + 1) * ONE_MIN_MS)
             if starts:
                 requests.append((symbol, min(starts)))
         budget = getattr(self.cm, "remote_fetch_budget", None)
@@ -9068,6 +9074,9 @@ class Passivbot:
             )
         elif allow_remote_fetch:
             raise ValueError("prepared trailing candles require cache-only derivation")
+        # Use the same finalized rows and quote cohort for both trailing views.
+        # The next synchronous calculation consumes this reference exactly once.
+        self._partial_fill_candles = prepared_candles if quotes is not None else {}
         if not hasattr(self, "trailing_prices"):
             self.trailing_prices = {}
         unavailable_reasons: dict[str, set[str]] = defaultdict(set)
@@ -10055,6 +10064,9 @@ class Passivbot:
                     str(order.get("side") or ""),
                     str(order.get("position_side") or ""),
                     numeric_fact(order.get("qty", order.get("amount"))),
+                    numeric_fact(order.get("amount")),
+                    numeric_fact(order.get("filled")),
+                    numeric_fact(order.get("remaining")),
                     numeric_fact(order.get("price")),
                     bool(order.get("reduce_only") or order.get("reduceOnly")),
                     str(
@@ -10081,6 +10093,7 @@ class Passivbot:
             return (
                 int(getattr(ev, "timestamp", 0) or 0),
                 str(getattr(ev, "id", "") or ""),
+                str(getattr(ev, "order_id", "") or ""),
                 source_ids,
                 str(getattr(ev, "symbol", "") or ""),
                 str(getattr(ev, "position_side", "") or ""),
@@ -10470,30 +10483,7 @@ class Passivbot:
             )
         if not isinstance(executed, dict):
             return False
-        if executed.get("_passivbot_cancel_requires_full_authoritative_confirmation"):
-            return True
-        if str(executed.get("status")).lower() in {"filled", "closed", "partially_filled"}:
-            return True
-        # A reported filled quantity is authoritative. Some venues report zero
-        # remaining on a cancelled order, so remaining is used only without it.
-        filled = executed.get("filled")
-        if filled not in (None, ""):
-            try:
-                filled = float(filled)
-            except (ValueError, TypeError):
-                return True
-            return not math.isfinite(filled) or filled != 0
-        remaining, amount = executed.get("remaining"), executed.get("amount")
-        if remaining in (None, "") or amount in (None, ""):
-            return False
-        try:
-            remaining, amount = float(remaining), float(amount)
-        except (ValueError, TypeError):
-            return True
-        if not (math.isfinite(remaining) and math.isfinite(amount)):
-            return True
-        # Below amount reports a fill; above it is an inconsistent pair.
-        return not math.isclose(remaining, amount, rel_tol=1e-9, abs_tol=1e-12)
+        return reconciler.order_zero_fill(executed) is False
 
     def _ambiguous_cancel_success_result(self, order: dict) -> dict:
         result = {
@@ -10643,6 +10633,11 @@ class Passivbot:
             self._request_authoritative_confirmation(
                 {"balance", "positions", "open_orders", "fills"}
             )
+        if "positions" in refreshed_surfaces:
+            # Keep the known fill identities paired with this position read.
+            self._entry_position_fill_ids = getattr(self, "_entry_recent_fill_ids", {})
+        if "open_orders" in refreshed_surfaces:
+            entry_confirmation.reconcile(self)
         if getattr(self, "_console_close_replacements", None):
             run_diagnostic_step(
                 "observe close replacement confirmation",
@@ -11173,8 +11168,6 @@ class Passivbot:
             # full account and fill confirmation.
             if self._cancel_result_requires_full_authoritative_confirmation(order):
                 return False
-            if scope_wave is not None and executor.write_reply_reports_fill_or_conflict(order):
-                return False
             status = str(order.get("status") or "").lower()
             if getattr(self, "exchange", None) == "weex" and status in {"pending", "canceling"}:
                 # Provisional rows must share an identity with a recorded write,
@@ -11194,6 +11187,8 @@ class Passivbot:
                 recognized += 1
                 continue
             if status == "open":
+                if executor._write_result_contradicts_action(order, "create"):
+                    return False
                 if scope_wave is not None:
                     if scope_wave.action != "create" or not reconciler.order_matches_inflight_create(
                         self, order
@@ -11217,12 +11212,24 @@ class Passivbot:
                     )
                 ):
                     return False
-                if cancel_wave is not None and (
-                    not cancel_wave.matches_submission(order)
-                    or not self.cca.ordinary_cancel_echo_has_no_fill(order)
+                statuses = executor._write_result_statuses(order)
+                if not entry_confirmation.terminal_cancel(statuses) or any(
+                    "fill" in status for status in statuses
                 ):
                     return False
-                if not self.order_matches_bot_cancellation(order):
+                if cancel_wave is not None:
+                    # Bitunix verifies its own raw zero-fill and submission evidence.
+                    if not (
+                        cancel_wave.matches_submission(order)
+                        and self.cca.ordinary_cancel_echo_has_no_fill(order)
+                        and self.order_matches_bot_cancellation(order)
+                    ):
+                        return False
+                elif order.get("filled") in (None, "") or not (
+                    reconciler.order_matches_local_write_identity(
+                        self, order, "recent_order_cancellations"
+                    )
+                ):
                     return False
                 recognized += 1
                 continue
@@ -12315,6 +12322,9 @@ class Passivbot:
             )
             guard = getattr(self, "_create_failure_guard", None)
             if guard is not None and fill_fetch_completed:
+                entry_confirmation.observe_fills(
+                    self, all_events, unchanged=tape_unchanged_by_proof
+                )
                 guard.confirm(
                     self,
                     (
@@ -12830,6 +12840,8 @@ class Passivbot:
         return self._cooldown_history_unavailable_reason(start_ms, now_ms) is None
 
     def _restrict_uncovered_entry_cooldowns(self, symbols, modes, now_ms):
+        """Return the confirmed lookbacks so Rust can distinguish no increase from no history."""
+        coverage = {}
         readiness = {}
         blocked = []
         reasons = {}
@@ -12845,11 +12857,13 @@ class Passivbot:
                 )
                 if not minutes:
                     continue
-                if minutes not in readiness:
-                    start = max(0, now_ms - minutes * 60_000)
-                    readiness[minutes] = self._cooldown_history_unavailable_reason(start, now_ms)
-                reason = readiness[minutes]
-                if reason is not None:
+                start = max(0, now_ms - minutes * 60_000)
+                if start not in readiness:
+                    readiness[start] = self._cooldown_history_unavailable_reason(start, now_ms)
+                reason = readiness[start]
+                if reason is None:
+                    coverage[(symbol, side)] = start
+                else:
                     # Pause new entries only. Resting entries were admitted with
                     # proven history; a transient fill refresh must not cancel them.
                     modes[side][symbol] = "tp_only"
@@ -12865,6 +12879,7 @@ class Passivbot:
             )
         else:
             self._clear_fill_risk_degradation("entry_cooldown")
+        return coverage
 
     def _unavailable_realized_loss_memory(self, now_ms, reason):
         self._report_fill_risk_degradation("realized_loss_memory", reason)
@@ -15334,6 +15349,7 @@ class Passivbot:
         }
         self._orchestrator_ema_bundle_completed = False
         self._orchestrator_ema_bundle_allows_quote_retry = False
+        self._orchestrator_close_ema_valid_until_ms = None
         self._orchestrator_ema_bundle_symbols = set()
         self._orchestrator_forager_m1_log_range_emas = {}
         self._monitor_runtime_forager_hints = {}
@@ -15442,6 +15458,7 @@ class Passivbot:
         optional_ema_drops: dict[tuple[str, str, str], list[tuple[str, float]]] = {}
         close_ema_recoveries: dict[str, list[tuple[float, int]]] = {}
         close_ema_fallbacks: dict[str, list[tuple[float, int, int, str, str]]] = {}
+        close_ema_deadlines: dict[tuple[str, float], int] = {}
         forager_gap_inputs_evaluated: set[tuple[str, str]] = set()
         forager_gap_inputs_consumed: set[tuple[str, str]] = set()
 
@@ -16233,6 +16250,28 @@ class Passivbot:
                 )
             return out, batched_values is not None and len(primary_spans) == len(spans)
 
+        held_hour_rollups: dict[str, tuple[int, int]] = {}
+        hourly_acquisition_errors = (TimeoutError, OhlcvFetchError, NetworkError)
+
+        async def fetch_held_hour_spans(
+            symbol: str, spans: list[float], *, remote: bool
+        ) -> dict[float, float]:
+            """Keep the same native-first reader for the batch and narrower retries."""
+            Passivbot._raise_if_shutdown_requested(self, "required_ema_h1_log_range")
+            if remote:
+                self.cm._remote_fetch_time_remaining()
+            values = await self.cm.get_latest_ema_metric_spans(
+                symbol,
+                {"log_range": spans},
+                timeframe="1h",
+                max_age_ms=h1_max_age_by_symbol[symbol],
+                allow_remote_fetch=remote,
+                allow_local_hour_preview=not remote,
+                held_hour_rollups=held_hour_rollups if self.has_position(symbol=symbol) else None,
+                allow_provisional_internal_gaps=True,
+            )
+            return {span: float(values["log_range"][span]) for span in spans}
+
         async def fetch_required_map(
             symbol: str,
             spans: list[float],
@@ -16251,16 +16290,29 @@ class Passivbot:
                 metric_key = "log_range"
                 metric_timeframe = "1h"
             batched_values: Optional[dict[float, float]] = None
-            try:
-                batched_values = await fetch_batched_ema_values(
-                    symbol,
-                    spans,
-                    ema_type,
-                )
-            except Exception:
-                # Retry each span through the primary reader. A failed batch
-                # may only mean its widest window was incomplete.
-                batched_values = None
+            held_hour = (
+                ema_type == "h1_log_range" and symbol in symbols_with_pos_set
+                and symbol not in cache_only_symbols and isinstance(self.cm, CandlestickManager)
+                and self.has_position(symbol=symbol)
+            )
+            retry_missing = False
+            if held_hour:
+                try:
+                    batched_values = await fetch_held_hour_spans(symbol, spans, remote=True)
+                except hourly_acquisition_errors:
+                    # Even at expiry, pages persisted before the failure can supply
+                    # the native hour or the prefix needed by the minute preview.
+                    retry_missing = True
+                    try:
+                        batched_values = await fetch_held_hour_spans(symbol, spans, remote=False)
+                    except hourly_acquisition_errors:
+                        batched_values = None
+            else:
+                try:
+                    batched_values = await fetch_batched_ema_values(symbol, spans, ema_type)
+                except Exception:
+                    # A failed batch may only mean its widest window was incomplete.
+                    batched_values = None
             cached_fallbacks: dict[float, float] = {}
             if metric_key is not None and batched_values is not None:
                 fallback_spans = [
@@ -16282,12 +16334,20 @@ class Passivbot:
                 Passivbot._raise_if_shutdown_requested(self, f"required_ema_{ema_type}")
                 span = float(sp)
                 try:
-                    val = float(
-                        batched_values[span]
-                        if batched_values is not None
-                        else await fn(symbol, span)
-                    )
+                    if retry_missing and (
+                        batched_values is None or math.isnan(batched_values[span])
+                    ):
+                        retry = await fetch_held_hour_spans(symbol, [span], remote=True)
+                        val = retry[span]
+                    else:
+                        val = float(
+                            batched_values[span]
+                            if batched_values is not None
+                            else await fn(symbol, span)
+                        )
                 except Exception as e:
+                    if held_hour and not isinstance(e, hourly_acquisition_errors):
+                        raise
                     reason = f"{type(e).__name__}: {e}"
                 else:
                     if math.isfinite(val):
@@ -16329,7 +16389,9 @@ class Passivbot:
                             symbol, ema_type, [sp for sp, _why in missing]
                         ),
                     )
-                raise MissingRequiredEma(symbol, ema_type, missing, detail)
+                raise MissingRequiredEma(
+                    symbol, ema_type, missing, detail, available=out if held_hour else None
+                )
             return out
 
         class MissingRequiredEma(RuntimeError):
@@ -16339,12 +16401,14 @@ class Passivbot:
                 ema_type: str,
                 missing: list[tuple[float, str]],
                 detail: str,
+                available: dict[float, float] | None = None,
             ):
                 super().__init__(
                     f"[ema] missing required {ema_type} EMA for {symbol}: {detail}"
                 )
                 self.symbol = symbol
                 self.ema_type = ema_type
+                self.available = available or {}
                 self.missing = list(missing)
                 self.detail = detail
 
@@ -16494,6 +16558,7 @@ class Passivbot:
                 raise MissingCloseEma(symbol, primary_missing, detail)
 
             missing: list[tuple[float, str]] = []
+            retained_deadlines = {}
             for span, reason in primary_missing:
                 key = (symbol, span)
                 prev = prev_by_span.get(span)
@@ -16519,6 +16584,7 @@ class Passivbot:
                         )
                         self._orchestrator_close_ema_fallback_counts[key] = n_fallbacks
                         reason_code, error_type = close_ema_reason_detail(reason)
+                        retained_deadlines[key] = prev_ts + max_fallback_age_ms
                         close_ema_fallbacks.setdefault(symbol, []).append(
                             (span, age_ms, n_fallbacks, reason_code, error_type)
                         )
@@ -16544,6 +16610,7 @@ class Passivbot:
                 if log_on_missing:
                     log_missing_close_ema(symbol, missing)
                 raise MissingCloseEma(symbol, missing, detail)
+            close_ema_deadlines.update(retained_deadlines)
             return out
 
         def projected_optional_map(
@@ -16648,8 +16715,6 @@ class Passivbot:
                 )
             )
 
-        held_hour_rollups: dict[str, tuple[int, int]] = {}
-
         async def fetch_batched_ema_values(
             symbol: str,
             spans: list[float],
@@ -16681,12 +16746,6 @@ class Passivbot:
                 timeframe=timeframe,
                 allow_remote_fetch=symbol not in cache_only_symbols,
             )
-            if (
-                timeframe == "1h" and symbol in symbols_with_pos_set
-                and symbol not in cache_only_symbols and isinstance(self.cm, CandlestickManager)
-                and self.has_position(symbol=symbol)
-            ):
-                call_kwargs["held_hour_rollups"] = held_hour_rollups
             values = await method(
                 symbol,
                 {metric_key: [float(span) for span in spans]},
@@ -16833,6 +16892,10 @@ class Passivbot:
                         [f"span={span:.8g} reason={reason}" for span, reason in missing]
                     )
                     raise MissingRequiredEma(sym, "m1_log_range", missing, detail)
+            # A late projection replaces the close map, including any
+            # fallback values that shared these spans.
+            for span in close:
+                close_ema_deadlines.pop((sym, span), None)
             self._orchestrator_ema_projection_symbols.add(sym)
             self._orchestrator_ema_projection_details[sym] = dict(projection_ctx)
             return close, vol, lr1m
@@ -16993,9 +17056,9 @@ class Passivbot:
                         ema_lr_1h,
                         "h1_log_range",
                     )
-                except Exception as exc:
-                    if not collect_input_unavailability(exc):
-                        raise
+                except MissingRequiredEma as exc:
+                    h1 = exc.available
+                    input_unavailability.append(exc)
                 Passivbot._raise_if_shutdown_requested(self, "orchestrator_ema_bundle")
                 if vol is None:
                     vol, _ = await fetch_map(sym, m1_volume_spans, ema_qv, "m1_volume")
@@ -17354,7 +17417,7 @@ class Passivbot:
                 close_ema_recoveries=close_ema_recoveries,
                 close_ema_fallbacks=close_ema_fallbacks,
                 forager_cached_ema_fallbacks=forager_cached_ema_fallbacks,
-                # A partial set of finite spans can still fail the required map.
+                # Count previews only for hourly values retained in the bundle.
                 held_hour_rollups={
                     sym: observation for sym, observation in held_hour_rollups.items()
                     if h1_log_range_emas.get(sym)
@@ -18274,12 +18337,18 @@ class Passivbot:
                         unready_held
                     )
                     self._held_post_prep_ema_unavailable_pending_entered = False
-        # An age-bounded carry-forward may expire before a retained quote retry.
-        # Refresh these features through the normal preparation on the next attempt.
+        # A partial close map can be discarded. Only carry deadlines for
+        # spans retained in the bundle, always from the original observations.
+        self._orchestrator_close_ema_valid_until_ms = min(
+            (
+                deadline for (symbol, span), deadline in close_ema_deadlines.items()
+                if span in m1_close_emas[symbol]
+            ),
+            default=None,
+        )
+        # Forager cache readiness still needs a fresh sweep on quote expiry.
         self._orchestrator_ema_bundle_allows_quote_retry = not (
-            close_ema_fallbacks
-            or forager_cached_ema_fallbacks
-            or forager_cached_metric_max_age_by_symbol
+            forager_cached_ema_fallbacks or forager_cached_metric_max_age_by_symbol
         )
         Passivbot._emit_ema_bundle_completed_event(
             self,
@@ -18490,6 +18559,7 @@ class Passivbot:
         return _OrchestratorPreparation(
             symbols=symbols,
             inputs=inputs,
+            close_ema_valid_until_ms=getattr(self, "_orchestrator_close_ema_valid_until_ms", None),
             allow_quote_retry=bool(
                 getattr(self, "_orchestrator_ema_bundle_allows_quote_retry", False)
             ),
@@ -18720,7 +18790,9 @@ class Passivbot:
         auto_unstuck_configured = self._auto_unstuck_configured_live()
         auto_unstuck_allowed = realized_memory is not None and auto_unstuck_configured
         now_ms = int(self.get_exchange_time())
-        self._restrict_uncovered_entry_cooldowns(symbols, mode_overrides, now_ms)
+        cooldown_coverage = self._restrict_uncovered_entry_cooldowns(
+            symbols, mode_overrides, now_ms
+        )
         fill_increase_timestamps = self._get_last_increase_fill_timestamps(
             symbols, now_ms=now_ms
         )
@@ -18839,6 +18911,7 @@ class Passivbot:
                     },
                     "trailing": trailing,
                     "trailing_available": trailing_available,
+                    "cooldown_history_start_ms": cooldown_coverage.get((symbol, pside)),
                     "last_increase_fill_timestamp_ms": last_increase_fill_timestamps.get(
                         symbol, {}
                     ).get(
@@ -18913,6 +18986,12 @@ class Passivbot:
         balance_validation.validate_balances(
             input_dict["balance_raw"], input_dict["balance"]
         )
+        partials, partial_reasons = partial_context.build(
+            self, symbol_to_idx, vars(self).pop("_partial_fill_candles", {}),
+            last_prices, _trailing_bundle_from_arrays,
+        )
+        if partials:
+            input_dict["partial_fills"] = partials
         input_json = json.dumps(input_dict)
         rust_call_id = self._next_live_event_remote_call_id("rust")
         orchestrator_started_ms = int(utc_ms())
@@ -19106,7 +19185,19 @@ class Passivbot:
                 execution_type,
                 execution_priority,
             )
+            if "keep_order_ref" in o:
+                tup += (o["keep_order_ref"],)
+            elif "residual_order_ref" in o:
+                tup += (None, o["residual_order_ref"])
             ideal_orders.setdefault(symbol, []).append(tup)
+
+        if partials or partial_reasons or getattr(self, "_partial_fill_reports", None):
+            run_diagnostic_step(
+                "partial fill decisions",
+                lambda: partial_context.observe(
+                    self, idx_to_symbol, partials, partial_reasons, orders, diagnostics["warnings"]
+                ),
+            )
 
         # Log EMA gating for symbols in normal mode with no position and no initial entry
         self._log_ema_gating(ideal_orders, m1_close_emas, last_prices, symbols)

@@ -425,6 +425,66 @@ unstuck span genes and materializes explicit runtime spans in saved candidates a
 Candidate finalization retains strategy coin pins and materializes the resulting spans
 before replay.
 
+## Working limit remainders
+
+A partial execution alone must not change an otherwise valid strategy objective.
+Compare the original strategy intent with the current market, effective balance,
+configuration and permissions on every decision. Rust remains stateless. There
+is no commitment timer, forced completion, chase or journal of previous ideals.
+
+1. Supply optional `partial_fills` groups by symbol, position side and entry or
+   close branch. [Order facts](exchange_integrations.md#partial-limit-evidence)
+   must agree with the [deduplicated execution history](fill_events_manager.md#execution-identity).
+   Replay a covered suffix against the real position and basis. Keep completed
+   siblings, remove only the credited executions, and use the preceding anchor
+   through the same completed candles and current quote for trailing signals.
+   Reject ambiguous ties, contradictory sizes, an intervening opposite action
+   or an unprovable boundary. A verified flat starting position is valid for an
+   initial entry. A reduction keeps the actual average entry price.
+2. Run the same strategy for the affected branch. Other branches, balances,
+   PnL, selection, budgets and protective orders remain factual. Match a single
+   objective by compatible role, grid levels by role and exact tick. Restore
+   disappeared grid members and reevaluate the remaining group monotonically.
+   Never concatenate independent ladders. Debit each objective in quantity
+   steps as `max(0, target - credited executions)`. A retained physical slice
+   consumes its own leaves once. Protective reducers already use net exposure
+   and never receive this second debit.
+3. Apply actual risk limits and loss admission. The Rust output may bind a
+   limit to `keep_order_ref` only for unchanged physical leaves and price. A
+   still-working slice can be smaller than a new order minimum. During active
+   cooldown, require proof that removing this one entry's fills clears the
+   wait. New orders, amendments and replacements receive no exemption. No
+   binding may override a stop, unavailable input or protective priority.
+   If a deeper grid level fills first on a flat reference, an unbound
+   initial order must use the held-side initial-partial role. With grid
+   staging and no cooldown, the original initial remainder and distinct
+   deeper levels can each retain their own execution credit.
+4. Python validates the complete batch and consumes exact bindings one-to-one
+   before ordinary matching. No bound row may reach submission. Replan on
+   disappearance or changed terms. Missing historical evidence uses ordinary
+   planning after bounded account synchronization. A repriced single
+   objective can carry a nonbinding `residual_order_ref` after ordinary
+   new-order admission. Allow price tolerance only against that source,
+   at equal leaves and role, without increasing entry notional or spending
+   loss headroom. No sibling may substitute for a changed partial. Observe
+   transitions in `order.partial_fill`. Restart reconstructs from the same
+   evidence with no saved decision.
+
+Open orders can show a new execution before either the position or the fill
+history reflects it. A change in working leaves, or a first observation with
+unproven history, invokes [bounded account settling](equity_hard_stop_loss.md#budgets-history-and-admission)
+for ordinary creates and cancels on that symbol and position side. Require a
+later position observation and a successful fill-tail fetch begun at least
+five seconds after the latest change. The wait ends after 15 seconds from
+the first unsettled observation even if history remains unavailable. Repeated
+observations of unchanged leaves cannot restart it. This delay grants no
+continuation credit. Dedicated HSL protection remains available. A real
+position change retains the normal aggregate HSL dependencies.
+
+Rust test fixtures script partial executions through the shared decision path.
+This is test-only. It exposes no setting, optimizer dimension or alternate GPU
+mode and makes no execution-probability claim.
+
 ## Backtest Limit Fill Buffer
 
 `backtest.limit_order_fill_buffer_fraction` is a simulation-only fraction with a canonical config
@@ -493,6 +553,22 @@ Close orders are computed recursively when the close threshold depends on wallet
 If effective `close` retracement `<= 0.0` and `close.threshold_exposure_ratio_slope == 0.0`, recursive closes all
 have the same price. Rust intentionally emits one full-position close in that case; `close.qty_fraction`
 is effectively moot because multiple same-price slices would be redundant.
+
+## GPU Trailing Martingale Entry Precision
+
+Bootstrap each entry price EMA from its Rust-supplied sample count with normalized
+weight mass and a compensated running mean. Discard the mass after bootstrap and
+carry the price residual into the scalar recurrence. Constant prices must remain constant.
+
+Directional NVIDIA CUDA replay with ordinary market orders disabled carries passive
+position costs and joint cash in f64. The non-recursive entry gate compares whole
+quantity steps against the original total exposure limit and threshold, including
+the Rust strict exposure margin. Passive reductions remove proportional cost.
+Actual net fills enter the existing binary32 realized-memory recurrence once.
+An exit without a passive tick or loss of unambiguous quantity units ends the
+passive cost history. Subsequent gates use the usual f32 calculation. A candidate
+whose quantity cannot be decoded uses the f32 gate for that decision. The recursive
+gate, fused sides and other vendors retain their existing gate arithmetic.
 
 ## GPU Market Execution Price Preparation
 
@@ -635,6 +711,24 @@ sustained bridged degradation, sustained unavailability, and full recoveries fro
 The Python output validator evaluates the submitted cooldown inputs through the
 same pure Rust policy, rather than trusting a producer-echoed duration.
 
+When live marks the current span unavailable, Rust can still evaluate a held add
+with no partial-fill group and no warmup for that span. Require a positive
+last-increase timestamp no later than the decision, or no increase found over
+confirmed fill coverage through the decision spanning the full cooldown ceiling.
+Live supplies the verified window start in `cooldown_history_start_ms`. An
+expired position-delta guard may disappear on restart without changing this
+decision. A recent position increase observed after its fill can still delay a
+running process until the effective cooldown from that observation expires,
+as with a complete score. Restart reconstructs timing from fills. Missing
+coverage cannot prove expiry. With factual exposure fixed,
+evaluate the ordinary duration at adverse scores zero and one. Nonnegative weights,
+clamps, rounding up to milliseconds and saturating deadline addition preserve
+monotonicity. The action can only narrow from full ladder to one add to blocked.
+EMA Anchor and sequential retracement staging already limit adds to one.
+Use the common action only when both endpoints agree. Otherwise retain scoped
+`rms_unavailable`. Neither bound supplies an observation, a duration for a partial
+reference or a ranking score. Recompute from the current input on every decision.
+
 Cooldown uses nonnegative additive weights for existing exposure ratio (without a
 unit cap) and adverse signed RMS. Apply floor/ceiling once after composition.
 A validated policy whose base/floor already reaches its ceiling is constant and
@@ -646,7 +740,7 @@ entries, not DCA on held graceful-stop positions. Keep held-side cooldown histor
 adverse inputs conservatively; effective trading modes remain Rust's decision.
 Current effective duration,
 not base alone, governs elapsed-time gating and entry-ladder staging. At effective
-zero retain existing strategy rules. Partial fills remain ordinary increasing fills.
+zero retain existing strategy rules. Partial entry fills start cooldown immediately. Only the [unchanged working remainder](#working-limit-remainders) may be exempt from its own wait.
 All new weights default to zero. Metal/CUDA screening supports these settings for
 EMA Anchor and Trailing Martingale, including directional and fused portfolios.
 GPU RMS uses a finite exponential recurrence, reads the expiring return from immutable
