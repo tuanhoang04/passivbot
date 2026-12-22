@@ -182,7 +182,16 @@ def test_shader_library_uses_vendor_source_and_compiler_flags(monkeypatch, is_hi
         assert "pb_ulong my_ulong = i;" in code
         assert "#define PASSIVBOT_HIP_PRIVATE_SECONDARY_REPLAY_SLOT 1" in code
         assert code.count("#define PASSIVBOT_HSL_LOOKBACK 1440") == 1
-        assert captured["options"] == ("--std=c++17", "-ffp-contract=off", "-fno-unroll-loops")
+        # gfx906 requires function-call-free shaders and a larger register
+        # budget than hipRTC's default 1024-thread launch limit permits.
+        assert captured["options"] == (
+            "--std=c++17",
+            "-ffp-contract=off",
+            "-fno-unroll-loops",
+            "-mllvm",
+            "-amdgpu-function-calls=false",
+            "--gpu-max-threads-per-block=256",
+        )
     else:
         assert captured["code"] == cuda_source(source)
         assert "#define PASSIVBOT_HIP_PRIVATE_SECONDARY_REPLAY_SLOT" not in captured["code"]
